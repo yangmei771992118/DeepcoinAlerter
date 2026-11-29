@@ -54,7 +54,10 @@ CREATE TABLE IF NOT EXISTS forecast_samples (
     due_at INTEGER NOT NULL,
     actual REAL,
     abs_error_pct REAL,
-    direction_hit INTEGER
+    direction_hit INTEGER,
+    trend INTEGER,
+    vol_bucket INTEGER,
+    atr_pct REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_forecast_samples_created
@@ -94,6 +97,10 @@ class SQLiteStore:
                 connection.execute("UPDATE aitrade_events SET effective=-1 WHERE outcome='hit'")
             if 'notified' not in columns:
                 connection.execute('ALTER TABLE aitrade_events ADD COLUMN notified INTEGER NOT NULL DEFAULT 1')
+            sample_columns = {str(row['name']) for row in connection.execute('PRAGMA table_info(forecast_samples)').fetchall()}
+            for name, column_type in (('trend', 'INTEGER'), ('vol_bucket', 'INTEGER'), ('atr_pct', 'REAL')):
+                if name not in sample_columns:
+                    connection.execute(f'ALTER TABLE forecast_samples ADD COLUMN {name} {column_type}')
             migrated = connection.execute("SELECT value FROM settings WHERE key='aitrade_effective_legacy_v1'").fetchone()
             if migrated is None:
                 connection.execute("UPDATE aitrade_events SET effective=-1 WHERE outcome='hit' AND effective=0")
@@ -500,10 +507,13 @@ class SQLiteStore:
             int(sample.get('samples') or 0),
             int(sample.get('created_at') or now_ms()),
             int(sample['due_at']),
+            None if sample.get('trend') is None else int(sample['trend']),
+            None if sample.get('vol_bucket') is None else int(sample['vol_bucket']),
+            None if sample.get('atr_pct') is None else float(sample['atr_pct']),
         )
         with self._connection() as connection:
             cursor = connection.execute(
-                '\n                INSERT INTO forecast_samples (\n                    symbol, source_timeframe, horizon_minutes, anchor, predicted,\n                    low, high, prob_up, samples, created_at, due_at\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ON CONFLICT(symbol, horizon_minutes, created_at) DO NOTHING\n                ',
+                '\n                INSERT INTO forecast_samples (\n                    symbol, source_timeframe, horizon_minutes, anchor, predicted,\n                    low, high, prob_up, samples, created_at, due_at,\n                    trend, vol_bucket, atr_pct\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ON CONFLICT(symbol, horizon_minutes, created_at) DO NOTHING\n                ',
                 values,
             )
             if cursor.rowcount == 0:
@@ -668,7 +678,7 @@ class SQLiteStore:
             parameters.append(symbol)
         with self._connection() as connection:
             rows = connection.execute(
-                f"SELECT horizon_minutes, anchor, predicted, low, high, actual, abs_error_pct, direction_hit FROM forecast_samples WHERE {' AND '.join(conditions)} ORDER BY id DESC LIMIT 20000",
+                f"SELECT horizon_minutes, anchor, predicted, low, high, actual, abs_error_pct, direction_hit, trend, vol_bucket FROM forecast_samples WHERE {' AND '.join(conditions)} ORDER BY id DESC LIMIT 20000",
                 parameters,
             ).fetchall()
         grouped: 'dict[int, list[sqlite3.Row]]' = {}
@@ -686,6 +696,9 @@ class SQLiteStore:
             return {'settled': len(items), 'mae': sum(errors) / len(errors), 'bias': bias / len(items), 'dir_rate': (hits / len(directional)) if directional else 0.0, 'coverage': covered / len(items)}
 
         result: 'dict[str, Any]' = {'total': len(rows), 'horizons': {}}
+        stratum_min = 20
+        trend_labels = {1: '多头', 0: '纠缠', -1: '空头'}
+        vol_labels = {0: '低波动', 1: '中波动', 2: '高波动'}
         for horizon, items in sorted(grouped.items()):
             summary = _summary(items)
             recent_items = items[:recent]
@@ -693,6 +706,28 @@ class SQLiteStore:
             summary['recent_mae'] = _summary(recent_items).get('mae', 0.0)
             summary['previous_mae'] = _summary(previous_items).get('mae', 0.0)
             summary['recent_settled'] = len(recent_items)
+            buckets: 'dict[tuple[int, int], list]' = {}
+            for item in items:
+                trend_value = item['trend']
+                vol_value = item['vol_bucket']
+                if trend_value is None or vol_value is None:
+                    continue
+                buckets.setdefault((int(trend_value), int(vol_value)), []).append(item)
+            strata = []
+            for (trend_value, vol_value), bucket_items in sorted(buckets.items()):
+                bucket_summary = _summary(bucket_items)
+                settled = int(bucket_summary.get('settled') or 0)
+                strata.append({
+                    'trend': trend_value,
+                    'vol_bucket': vol_value,
+                    'label': f"{trend_labels.get(trend_value, '未知')}·{vol_labels.get(vol_value, '未知')}",
+                    'settled': settled,
+                    'dir_rate': float(bucket_summary.get('dir_rate') or 0.0),
+                    'coverage': float(bucket_summary.get('coverage') or 0.0),
+                    'mae': float(bucket_summary.get('mae') or 0.0),
+                    'sufficient': settled >= stratum_min,
+                })
+            summary['regimes'] = strata
             result['horizons'][horizon] = summary
         return result
 

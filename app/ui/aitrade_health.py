@@ -8,6 +8,7 @@ from app.data.store import SQLiteStore
 _HEADERS = ['预测周期', '已结算', '平均绝对误差', '方向命中率', '90% 区间覆盖', '平均偏差', '近 50 条误差', '漂移判断']
 _CAL_HEADERS = ['预测周期', '预测上涨概率', '实际上涨比例', '样本数', '校准判断']
 _EFFECT_HEADERS = ['预警类型', '方向', '样本', '15m延续', '30m延续', '60m延续', '15m MFE', '15m MAE', '60m MFE', '60m MAE']
+_STRATA_HEADERS = ['预测周期', '市场状态', '已结算', '方向命中率', '90% 区间覆盖', '平均绝对误差', '判断']
 _DAYS = {'近 1 天': 1, '近 7 天': 7, '近 30 天': 30}
 _HORIZON_ORDER = (5, 10, 15, 30, 60, 180, 360, 1440)
 
@@ -51,7 +52,7 @@ class AitradeHealthWidget(QWidget):
         bar.addWidget(self.summary_label)
         bar.addStretch()
         layout.addLayout(bar)
-        note = QLabel('体检方式：新版样本在每根已收盘 5m K 线最多记录一次，以该 K 线收盘价和收盘时间为锚点，并只在目标时刻完全一致的已收盘 K 线上结算；缺少精确目标 K 线的样本不参与误差统计。旧版已结算样本保留作历史参考。平均绝对误差越接近 0 越好；90% 区间覆盖应接近 90%；近 50 条误差明显高于更早样本时提示“变差”，样本少于 30 条时不做稳定性判断。长周期相邻样本仍可能重叠，样本数不等于独立样本数。概率校准按预测上涨概率分桶，对比实际上涨比例；样本满 30 条后才自动校准。24 小时方向不具稳定优势，只作区间参考。')
+        note = QLabel('体检方式：新版样本在每根已收盘 5m K 线最多记录一次，以该 K 线收盘价和收盘时间为锚点，并只在目标时刻完全一致的已收盘 K 线上结算；缺少精确目标 K 线的样本不参与误差统计。旧版已结算样本保留作历史参考。平均绝对误差越接近 0 越好；90% 区间覆盖应接近 90%；近 50 条误差明显高于更早样本时提示“变差”，样本少于 30 条时不做稳定性判断。长周期相邻样本仍可能重叠，样本数不等于独立样本数。概率校准按预测上涨概率分桶，对比实际上涨比例；样本满 30 条后才自动校准。24 小时方向不具稳定优势，只作区间参考。预测区间已按当前波动率（ATR）归一化：高波动时区间自动放宽，低波动时收窄，避免不同波动环境下区间过宽或过窄。')
         note.setObjectName('muted')
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -93,6 +94,20 @@ class AitradeHealthWidget(QWidget):
         self.effect_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         effect_layout.addWidget(self.effect_table)
         self.tabs.addTab(effect_page, '预警效果')
+        strata_page = QWidget()
+        strata_layout = QVBoxLayout(strata_page)
+        strata_note = QLabel('市场状态分层：按预测发出时的均线方向（多头/空头/纠缠）与波动分位（低/中/高）分组，分别统计方向命中率与 90% 区间覆盖。这样可以看模型在哪种行情下有效、在哪种行情下失效。单组已结算样本少于 20 条时只显示“样本不足”，不给结论；旧版样本没有记录市场状态，不参与分层。')
+        strata_note.setObjectName('muted')
+        strata_note.setWordWrap(True)
+        strata_layout.addWidget(strata_note)
+        self.strata_table = QTableWidget(0, len(_STRATA_HEADERS))
+        self.strata_table.setHorizontalHeaderLabels(_STRATA_HEADERS)
+        self.strata_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.strata_table.verticalHeader().setVisible(False)
+        self.strata_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.strata_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        strata_layout.addWidget(self.strata_table)
+        self.tabs.addTab(strata_page, '市场状态分层')
         layout.addWidget(self.tabs)
         hint = QLabel('预测只说明“同样形态下历史收益的分布”，不代表这次一定发生；误差统计只使用真实到期数据，不会用浮动价凑结果。')
         hint.setObjectName('muted')
@@ -171,7 +186,58 @@ class AitradeHealthWidget(QWidget):
                     item.setForeground(QColor(colors[column]))
                 self.table.setItem(row, column, item)
         self._refresh_calibration(days, symbol_filter)
+        self._refresh_strata(order, horizons)
         self._refresh_alert_effects(days, symbol_filter)
+
+    def _refresh_strata(self, order: 'list[int]', horizons: 'dict') -> 'None':
+        rows: 'list[tuple[int, dict]]' = []
+        for minutes in order:
+            summary = horizons.get(minutes) or {}
+            for regime in summary.get('regimes') or []:
+                rows.append((minutes, regime))
+        self.strata_table.setRowCount(len(rows))
+        if not rows:
+            self.strata_table.setRowCount(1)
+            cell = QTableWidgetItem('暂无可分层的样本（需要新版样本并记录市场状态）')
+            cell.setForeground(QColor('#94a3b8'))
+            self.strata_table.setItem(0, 0, cell)
+            for column in range(1, len(_STRATA_HEADERS)):
+                self.strata_table.setItem(0, column, QTableWidgetItem(''))
+            return
+        for index, (minutes, regime) in enumerate(rows):
+            settled = int(regime.get('settled') or 0)
+            sufficient = bool(regime.get('sufficient'))
+            if not sufficient:
+                values = [_horizon_label(minutes), str(regime.get('label') or '未知'), str(settled), '—', '—', '—', '样本不足']
+                colors = {6: '#94a3b8'}
+            else:
+                dir_rate = float(regime.get('dir_rate') or 0.0)
+                coverage = float(regime.get('coverage') or 0.0)
+                mae = float(regime.get('mae') or 0.0)
+                if dir_rate >= 0.55:
+                    direction_text, direction_color = '方向有效', '#22c55e'
+                elif dir_rate < 0.45:
+                    direction_text, direction_color = '方向偏弱', '#ef4444'
+                else:
+                    direction_text, direction_color = '方向中性', '#e2e8f0'
+                if coverage < 0.75:
+                    coverage_text = '区间偏窄'
+                elif coverage > 0.97:
+                    coverage_text = '区间过宽'
+                else:
+                    coverage_text = '区间合理'
+                values = [_horizon_label(minutes), str(regime.get('label') or '未知'), str(settled), f'{dir_rate:.1%}', f'{coverage:.0%}', f'{mae:.3f}%', f'{direction_text} · {coverage_text}']
+                colors = {
+                    3: '#22c55e' if dir_rate >= 0.55 else '#ef4444' if dir_rate < 0.45 else '#e2e8f0',
+                    4: '#22c55e' if 0.75 <= coverage <= 0.97 else '#f59e0b',
+                    6: direction_color,
+                }
+            for column, text in enumerate(values):
+                cell = QTableWidgetItem(text)
+                color = colors.get(column)
+                if color:
+                    cell.setForeground(QColor(color))
+                self.strata_table.setItem(index, column, cell)
 
     def _refresh_alert_effects(self, days: 'int', symbol: 'str | None') -> 'None':
         try:

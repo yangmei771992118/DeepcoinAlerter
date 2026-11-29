@@ -562,6 +562,9 @@ class AitradeWorker(QThread):
         anchor = float(forecast_items[-1][1])
         if anchor_time <= 0 or anchor <= 0 or state.last_forecast_bar >= anchor_time:
             return
+        trend_value = meta.get('trend')
+        vol_value = meta.get('vol_bucket')
+        atr_value = meta.get('atr_pct')
         rows = []
         for minutes, item in projections.items():
             if not isinstance(minutes, int) or not isinstance(item, dict) or item.get('status') != 'ok':
@@ -575,7 +578,7 @@ class AitradeWorker(QThread):
             high = float(item['high']) * ratio
             if predicted <= 0 or low <= 0 or high <= 0:
                 continue
-            rows.append({'symbol': symbol, 'source_timeframe': str(item.get('fallback_timeframe') or meta.get('source') or self.timeframe), 'horizon_minutes': int(minutes), 'anchor': anchor, 'predicted': predicted, 'low': low, 'high': high, 'prob_up': float(item.get('prob_up') or 0.0), 'samples': int(item.get('samples') or 0), 'created_at': anchor_time, 'due_at': anchor_time + int(minutes) * 60000})
+            rows.append({'symbol': symbol, 'source_timeframe': str(item.get('fallback_timeframe') or meta.get('source') or self.timeframe), 'horizon_minutes': int(minutes), 'anchor': anchor, 'predicted': predicted, 'low': low, 'high': high, 'prob_up': float(item.get('prob_up') or 0.0), 'samples': int(item.get('samples') or 0), 'created_at': anchor_time, 'due_at': anchor_time + int(minutes) * 60000, 'trend': trend_value, 'vol_bucket': vol_value, 'atr_pct': atr_value})
         if not rows:
             return
         state.last_forecast_bar = anchor_time

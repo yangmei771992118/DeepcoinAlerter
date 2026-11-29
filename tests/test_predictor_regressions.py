@@ -42,6 +42,40 @@ class EmpiricalForecastAlignmentTests(unittest.TestCase):
             self.assertIn('无法精确对齐', result[minutes]['reason'])
 
 
+class VolatilityNormalizedForecastTests(unittest.TestCase):
+    @staticmethod
+    def _frame(spike: 'bool') -> 'pd.DataFrame':
+        rng = np.random.default_rng(7)
+        steps = rng.normal(0.0, 0.3, 400)
+        rows = []
+        price = 100.0
+        for index in range(400):
+            open_price = price
+            close = price + float(steps[index])
+            high = max(open_price, close) + 0.15
+            low = min(open_price, close) - 0.15
+            if spike and index == 399:
+                high = close + 6.0
+                low = close - 6.0
+            rows.append({
+                'open_time': 1_700_000_000_000 + index * 300_000,
+                'open': open_price, 'high': high, 'low': low, 'close': close, 'volume': 1.0,
+            })
+            price = close
+        return pd.DataFrame(rows)
+
+    def test_interval_width_follows_current_volatility(self):
+        calm = predictor.empirical_forecast(self._frame(False), '5m', None, (15,))[15]
+        spiked = predictor.empirical_forecast(self._frame(True), '5m', None, (15,))[15]
+        self.assertEqual(calm['status'], 'ok')
+        self.assertEqual(spiked['status'], 'ok')
+        self.assertTrue(calm.get('vol_normalized'))
+        calm_width = calm['high'] - calm['low']
+        spiked_width = spiked['high'] - spiked['low']
+        self.assertGreater(calm_width, 0)
+        self.assertGreater(spiked_width, calm_width * 1.5)
+
+
 class EstimatedLevelPromotionTests(unittest.TestCase):
     def _analyze(self, direction, estimated_support, estimated_resistance):
         sign = 1 if direction == 'long' else -1

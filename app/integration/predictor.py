@@ -315,43 +315,60 @@ def empirical_forecast(frame: 'pd.DataFrame', timeframe: 'str' = '5m', anchor: '
             result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟的历史样本不足'}
             continue
         returns = close_array[indices + bars] / close_array[indices] - 1.0
-        valid = np.isfinite(returns)
+        try:
+            atr_series = np.asarray(context.get('atr_pct'), dtype=float)
+        except (TypeError, ValueError):
+            atr_series = None
+        if atr_series is None or atr_series.size != close_array.size:
+            atr_series = np.ones_like(close_array)
+        valid = np.isfinite(returns) & np.isfinite(atr_series[indices]) & (atr_series[indices] > 0)
         returns = returns[valid]
+        scale = np.asarray(atr_series[indices][valid], dtype=float)
         indices = indices[valid]
         if returns.size < _FORECAST_POOL_MIN:
             result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟的收益样本异常'}
             continue
+        # 波动率归一化：把历史收益换算成“每单位 ATR”的标准化收益，
+        # 再用当前 ATR 还原目标价与区间宽度，避免不同波动环境下区间过宽或过窄。
+        normalized = returns / scale
         same = (trend[indices] == current_trend) & (vol_bucket[indices] == current_vol)
-        group = returns[same]
+        group = normalized[same]
         pooled_samples = max(pooled_samples, int(returns.size))
         if group.size >= _FORECAST_GROUP_MIN:
             sample = group
+            raw_sample = returns[same]
             source = 'group'
             used = int(group.size)
         elif returns.size >= _FORECAST_POOL_MIN:
-            sample = returns
+            sample = normalized
+            raw_sample = returns
             source = 'pooled'
             used = int(returns.size)
         else:
             result[int(minutes)] = {'status': 'insufficient', 'reason': '同样形态样本不足'}
             continue
-        median = float(np.median(sample))
-        q_low = float(np.quantile(sample, _FORECAST_Q_LOW))
-        q_high = float(np.quantile(sample, _FORECAST_Q_HIGH))
+        unit = float(context.get('current_atr_pct') or 0.0)
+        if not math.isfinite(unit) or unit <= 0:
+            unit = 1.0
+        median = float(np.median(sample)) * unit
+        q_low = float(np.quantile(sample, _FORECAST_Q_LOW)) * unit
+        q_high = float(np.quantile(sample, _FORECAST_Q_HIGH)) * unit
         price = base * (1.0 + median)
         low = max(0.0, base * (1.0 + q_low))
         high = base * (1.0 + q_high)
-        prob_up = float(np.mean(sample > 0))
+        prob_up = float(np.mean(raw_sample > 0))
         weak_direction = max(prob_up, 1.0 - prob_up) < _FORECAST_DIRECTION_MIN
         range_only = int(minutes) in _FORECAST_RANGE_ONLY
         any_ok = True
-        result[int(minutes)] = {'status': 'ok', 'price': price, 'low': low, 'high': high, 'change_pct': median, 'low_pct': q_low, 'high_pct': q_high, 'median_pct': median, 'prob_up': prob_up, 'weak_direction': weak_direction, 'range_only': range_only, 'direction_uncertain': bool(range_only or weak_direction), 'samples': used, 'source': source, 'anchor': base}
+        result[int(minutes)] = {'status': 'ok', 'price': price, 'low': low, 'high': high, 'change_pct': median, 'low_pct': q_low, 'high_pct': q_high, 'median_pct': median, 'prob_up': prob_up, 'weak_direction': weak_direction, 'range_only': range_only, 'direction_uncertain': bool(range_only or weak_direction), 'samples': used, 'source': source, 'anchor': base, 'vol_normalized': True}
     meta = _forecast_meta(timeframe, 'ok' if any_ok else 'insufficient', '' if any_ok else '可用样本不足，暂不预测', pooled_samples, context['condition'])
     if not any_ok:
         return meta
     meta['_meta']['atr_pct'] = context['current_atr_pct']
     meta['_meta']['vol_percentile'] = context['current_percentile']
     meta['_meta']['trend'] = current_trend
+    meta['_meta']['vol_bucket'] = current_vol
+    meta['_meta']['vol_normalized'] = True
     result.update(meta)
     return result
 

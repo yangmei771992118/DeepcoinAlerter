@@ -16,6 +16,8 @@ pg.setConfigOptions(antialias=True, background='#0b1220', foreground='#94a3b8')
 
 _UP_COLOR = '#22c55e'
 _DOWN_COLOR = '#ef4444'
+_UP_BORDER = '#15803d'
+_DOWN_BORDER = '#b91c1c'
 _MUTED_COLOR = '#94a3b8'
 _GRID_COLOR = '#1e293b'
 _CROSS_COLOR = QColor(148, 163, 184, 170)
@@ -64,17 +66,19 @@ class CandlestickItem(GraphicsObject):
         self.picture = QPicture()
         painter = QPainter(self.picture)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        width = self.seconds_per_bar * 0.62
+        width = self.seconds_per_bar * 0.68
         for row in self.frame.itertuples(index=False):
             timestamp = float(row.open_time) / 1000
             up = row.close >= row.open
             color = QColor(_UP_COLOR) if up else QColor(_DOWN_COLOR)
+            border = QColor(_UP_BORDER) if up else QColor(_DOWN_BORDER)
             painter.setPen(pg.mkPen(color, width=1))
             painter.drawLine(QPointF(timestamp, float(row.low)), QPointF(timestamp, float(row.high)))
+            painter.setPen(pg.mkPen(border, width=1))
             painter.setBrush(pg.mkBrush(color))
             top = max(float(row.open), float(row.close))
             bottom = min(float(row.open), float(row.close))
-            minimum = max((float(row.high) - float(row.low)) * 0.05, float(row.close) * 1e-7, 1e-9)
+            minimum = max((float(row.high) - float(row.low)) * 0.08, float(row.close) * 1e-7, 1e-9)
             height = max(top - bottom, minimum)
             center = (top + bottom) / 2.0
             painter.drawRect(QRectF(timestamp - width / 2, center - height / 2, width, height))
@@ -294,17 +298,17 @@ class MarketChart(pg.GraphicsLayoutWidget):
             self.price_plot.setTitle('暂无行情数据', color=_MUTED_COLOR, size='11pt')
             self._hide_hover()
             return
-        visible = frame.tail(220).copy()
+        visible = frame.tail(180).copy()
         self._hover_frame = visible
         self._hover_times = visible['open_time'].to_numpy(dtype=float) / 1000.0
         self.price_plot.setTitle('')
         self._candles = CandlestickItem(visible, timeframe_seconds)
         self.price_plot.addItem(self._candles)
         times = self._hover_times
-        ema20 = self.price_plot.plot(times, ema(visible['close'], 20).to_numpy(), pen=pg.mkPen('#38bdf8', width=1.1), name='EMA20')
-        ema60 = self.price_plot.plot(times, ema(visible['close'], 60).to_numpy(), pen=pg.mkPen('#f59e0b', width=1.1), name='EMA60')
-        ema20.setZValue(5)
-        ema60.setZValue(5)
+        ema20 = self.price_plot.plot(times, ema(visible['close'], 20).to_numpy(), pen=pg.mkPen('#38bdf8', width=1.0), name='EMA20')
+        ema60 = self.price_plot.plot(times, ema(visible['close'], 60).to_numpy(), pen=pg.mkPen('#f59e0b', width=1.0), name='EMA60')
+        ema20.setZValue(-2)
+        ema60.setZValue(-2)
         colors = [_UP_COLOR if close >= open_ else _DOWN_COLOR for open_, close in zip(visible['open'], visible['close'])]
         volume = pg.BarGraphItem(x=times, height=visible['volume'].to_numpy(dtype=float), width=timeframe_seconds * 0.62, brushes=[pg.mkBrush(color) for color in colors], pens=[pg.mkPen(None)] * len(colors))
         self.volume_plot.addItem(volume)

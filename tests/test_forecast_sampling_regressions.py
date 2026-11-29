@@ -64,6 +64,17 @@ class ForecastSamplingTests(unittest.TestCase):
         self.assertEqual(len(self._rows()), 2)
         self.assertEqual(len(self.worker._forecast_pending), 2)
 
+    def test_records_market_regime_fields(self):
+        projections = self._projections((5,))
+        projections['_meta'].update({'trend': 1, 'vol_bucket': 2, 'atr_pct': 0.0123})
+        self.worker._record_forecast(
+            self.state, self.symbol, projections, [(self.anchor_time, 200.0)],
+        )
+        row = self._rows()[0]
+        self.assertEqual(row['trend'], 1)
+        self.assertEqual(row['vol_bucket'], 2)
+        self.assertAlmostEqual(row['atr_pct'], 0.0123)
+
     def test_database_unique_key_deduplicates_across_worker_instances(self):
         self._record(horizons=(5,))
         restarted = self._new_worker()
