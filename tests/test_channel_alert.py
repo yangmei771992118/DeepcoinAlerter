@@ -117,6 +117,17 @@ class ChannelAlertTest(unittest.TestCase):
         self.assertFalse(worker.channels_enabled)
         worker.deleteLater()
 
+    def test_reenable_seeds_baseline_again(self):
+        seeded = self.frame.iloc[:-1]
+        with mock.patch.object(worker_module, 'compute_channels', return_value=_channels(len(seeded))):
+            self.worker._channel_alert(self.state, 'BINANCE:ETHUSDT', seeded)
+        self.worker.set_channels_enabled(False)
+        with mock.patch.object(worker_module, 'compute_channels', return_value=_channels(len(self.frame))):
+            self.assertIsNone(self.worker._channel_alert(self.state, 'BINANCE:ETHUSDT', self.frame))
+        self.worker.set_channels_enabled(True)
+        with mock.patch.object(worker_module, 'compute_channels', return_value=_channels(len(self.frame))):
+            self.assertIsNone(self.worker._channel_alert(self.state, 'BINANCE:ETHUSDT', self.frame))
+
     def test_channel_params_flow_into_compute(self):
         with mock.patch.object(worker_module, 'compute_channels', return_value=_channels(len(self.frame))) as mocked:
             self.worker.set_channel_params({'n1': 30, 'm1': 3.0, 'touch': 0.3, 'count': 3,

@@ -9,7 +9,7 @@ from app.core.formatting import round_percent
 from app.integration.predictor import confidence_text
 from app.integration.worker import AitradeWorker
 from app.ui.aitrade_widget import (
-    AitradeWidget, _channel_summary_text, _direction_uncertain, _estimated_level_state, _level_value_html,
+    AitradeWidget, _channel_summary_html, _channel_summary_text, _direction_uncertain, _estimated_level_state, _level_value_html,
 )
 
 
@@ -74,6 +74,18 @@ class LevelAndLatencyTextTests(unittest.TestCase):
         self.assertEqual(_channel_summary_text(items), '激进支撑 3,312.50 ｜ 保守压力 3,399.00')
         self.assertEqual(_channel_summary_text([]), '')
         self.assertEqual(_channel_summary_text(None), '')
+
+    def test_channel_summary_html_colors_by_direction(self):
+        items = [
+            {'name': '激进', 'direction': 'up', 'price': 3312.5},
+            {'name': '保守', 'direction': 'down', 'price': 3399.0},
+        ]
+        text = _channel_summary_html(items)
+        self.assertIn('color:#22c55e', text)
+        self.assertIn('color:#ef4444', text)
+        self.assertIn('激进支撑', text)
+        self.assertEqual(_channel_summary_html([]), '')
+        self.assertEqual(_channel_summary_html(None), '')
 
 
 if __name__ == '__main__':

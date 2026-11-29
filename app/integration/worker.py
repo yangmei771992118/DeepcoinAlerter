@@ -343,6 +343,7 @@ class AitradeWorker(QThread):
     def _channel_alert(self, state: '_SymbolState', symbol: 'str', frame, latency: 'dict | None' = None) -> 'dict | None':
         '''三档 ATR 通道：仅在多级共振或共振翻转时提醒，且每根已收盘 K 线最多一次。'''
         if not self.channels_enabled:
+            state.channel_bar_time = 0
             return None
         if frame is None or len(frame) < 60:
             return None

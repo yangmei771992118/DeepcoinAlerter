@@ -601,18 +601,19 @@ class SQLiteStore:
         return 'volatility'
 
     def alert_outcomes(self, days: 'int' = 7, symbol: 'str | None' = None, limit: 'int' = 1000) -> 'list[dict[str, Any]]':
-        '''统计波动/提前预警后 15/30/60 分钟的延续率与平均最大有利/不利波动。
+        '''统计波动/提前预警与 ATR 通道共振后 15/30/60 分钟的延续率与平均最大有利/不利波动。
 
         用预警时的价格作为基准，读取预警后 1 小时内的 5 分钟本地 K 线；
-        只统计 kind='volatility' 且方向为 up/down 的预警，按消息前缀区分临近/压缩/量价。
+        统计 kind='volatility' 且方向为 up/down 的预警（按消息前缀区分临近/压缩/量价），
+        以及 kind='channel' 的 ATR 通道共振事件（单独归为 channel 类）。
         '''
         cutoff = now_ms() - max(1, int(days)) * 86400000
-        conditions = ["kind='volatility'", "direction IN ('up', 'down')", 'created_at>=?']
+        conditions = ["kind IN ('volatility', 'channel')", "direction IN ('up', 'down')", 'created_at>=?']
         parameters: 'list[Any]' = [cutoff]
         if symbol:
             conditions.append('symbol=?')
             parameters.append(symbol)
-        sql = f"SELECT id, symbol, direction, price, message, created_at FROM aitrade_events WHERE {' AND '.join(conditions)} ORDER BY id DESC LIMIT ?"
+        sql = f"SELECT id, symbol, kind, direction, price, message, created_at FROM aitrade_events WHERE {' AND '.join(conditions)} ORDER BY id DESC LIMIT ?"
         parameters.append(max(50, min(5000, int(limit))))
         with self._connection() as connection:
             events = connection.execute(sql, parameters).fetchall()
@@ -629,7 +630,7 @@ class SQLiteStore:
                 if not candles:
                     continue
                 direction = str(event['direction']).lower()
-                category = self._alert_category(event['message'])
+                category = 'channel' if str(event['kind']) == 'channel' else self._alert_category(event['message'])
                 outcomes: 'dict[int, dict[str, float]]' = {}
                 for minutes in (15, 30, 60):
                     target = start + minutes * 60

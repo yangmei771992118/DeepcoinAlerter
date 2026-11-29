@@ -23,6 +23,9 @@ class ChannelToggleTest(unittest.TestCase):
         self.assertFalse(self.widget.channel_check.isChecked())
         self.assertFalse(self.widget.chart._channels_enabled)
 
+    def test_channel_line_hidden_by_default(self):
+        self.assertTrue(self.widget.channel_label.isHidden())
+
     def test_toggle_emits_and_updates_chart(self):
         received = []
         self.widget.channels_enabled_changed.connect(received.append)

@@ -54,6 +54,23 @@ def _channel_summary_text(items) -> 'str':
     return ' ｜ '.join(parts)
 
 
+def _channel_summary_html(items) -> 'str':
+    '''把三档通道摘要拼成带红绿分色的 HTML 片段，非法价格直接跳过。'''
+    parts = []
+    for item in items or []:
+        try:
+            price = float(item.get('price') or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        up = item.get('direction') == 'up'
+        side = '支撑' if up else '压力'
+        color = '#22c55e' if up else '#ef4444'
+        parts.append(f"<span style=\"color:{color}\">{item.get('name', '')}{side} {format_price(price)}</span>")
+    return ' ｜ '.join(parts)
+
+
 def _confidence_tooltip(prediction) -> 'str':
     if prediction.calibrated:
         text = f'规则分 {prediction.raw_confidence:.1f}% → 历史校准 {prediction.confidence:.1f}%'
@@ -537,6 +554,12 @@ class AitradeWidget(QWidget):
         self.levels_label.setWordWrap(True)
         self.levels_label.setMinimumHeight(46)
         right_layout.addWidget(self.levels_label)
+        self.channel_label = QLabel('')
+        self.channel_label.setTextFormat(Qt.TextFormat.RichText)
+        self.channel_label.setWordWrap(True)
+        self.channel_label.setMinimumHeight(18)
+        self.channel_label.setVisible(False)
+        right_layout.addWidget(self.channel_label)
         self.stance_label = QLabel('等待预判')
         self.stance_label.setObjectName('sectionTitle')
         self.stance_label.setWordWrap(True)
@@ -1203,9 +1226,9 @@ class AitradeWidget(QWidget):
             f"预估位：支撑 {estimated_support_text}（{status_labels[estimated_support_state]}）｜ 阻力 {estimated_resistance_text}（{status_labels[estimated_resistance_state]}）",
             f'预期波动区间（±1.5 ATR）：{format_price(prediction.target_low)} ~ {format_price(prediction.target_high)}',
         ]
-        channel_text = _channel_summary_text(payload.get('channel_summary'))
-        if channel_text:
-            watch_lines.append('ATR通道：' + channel_text)
+        channel_html = _channel_summary_html(payload.get('channel_summary'))
+        self.channel_label.setVisible(bool(channel_html))
+        self.channel_label.setText('ATR通道：' + channel_html if channel_html else '')
         watch_lines.append(forecast_text)
         touch = proximity.get('touch') or {}
         if touch.get('status') == 'ok':
