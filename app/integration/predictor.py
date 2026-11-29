@@ -184,6 +184,8 @@ def _forecast_context(frame: 'pd.DataFrame') -> 'tuple[dict | None, str]':
 
 FORECAST_HORIZONS: 'tuple[int, ...]' = (5, 10, 15, 30, 60, 180, 360, 1440)
 LONG_FORECAST_HORIZONS: 'tuple[int, ...]' = (30, 60, 180, 360, 1440)
+VOLATILITY_HORIZONS: 'tuple[int, ...]' = (15, 30, 60)
+VOLATILITY_THRESHOLDS: 'tuple[float, ...]' = (0.005, 0.01, 0.02)
 
 
 def empirical_forecast(frame: 'pd.DataFrame', timeframe: 'str' = '5m', anchor: 'float | None' = None, horizons: 'tuple[int, ...]' = FORECAST_HORIZONS) -> 'dict':
@@ -232,7 +234,9 @@ def empirical_forecast(frame: 'pd.DataFrame', timeframe: 'str' = '5m', anchor: '
             result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟的历史样本不足'}
             continue
         returns = close_array[indices + bars] / close_array[indices] - 1.0
-        returns = returns[np.isfinite(returns)]
+        valid = np.isfinite(returns)
+        returns = returns[valid]
+        indices = indices[valid]
         if returns.size < _FORECAST_POOL_MIN:
             result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟的收益样本异常'}
             continue
@@ -267,6 +271,70 @@ def empirical_forecast(frame: 'pd.DataFrame', timeframe: 'str' = '5m', anchor: '
     meta['_meta']['atr_pct'] = context['current_atr_pct']
     meta['_meta']['vol_percentile'] = context['current_percentile']
     meta['_meta']['trend'] = current_trend
+    result.update(meta)
+    return result
+
+
+def volatility_outlook(frame: 'pd.DataFrame', timeframe: 'str' = '5m', horizons: 'tuple[int, ...]' = VOLATILITY_HORIZONS, thresholds: 'tuple[float, ...]' = VOLATILITY_THRESHOLDS) -> 'dict':
+    '''估计未来 N 分钟内出现指定幅度波动的概率与典型幅度，不预测方向。
+
+    与方向预测共用“均线方向 × 波动分位”的形态分组，统计同样形态下
+    向前 N 分钟绝对收益的分布：达到各阈值的比例，以及 50%/80%/90% 分位幅度。
+    '''
+    context, reason = _forecast_context(frame)
+    if context is None:
+        return {'_meta': {'status': 'insufficient', 'note': f'{reason}，暂不估计波动', 'samples': 0, 'condition': ''}}
+    close = context['close']
+    percentile = context['percentile']
+    trend = context['trend']
+    vol_bucket = context['vol_bucket']
+    current_trend = context['current_trend']
+    current_vol = context['current_vol']
+    period_minutes = _TIMEFRAME_SECONDS.get(timeframe, 300) / 60.0
+    total = len(close)
+    result: 'dict' = {}
+    any_ok = False
+    pooled_samples = 0
+    for minutes in horizons:
+        bars = max(1, int(round(float(minutes) / period_minutes)))
+        limit = total - bars
+        if limit <= _FORECAST_WARMUP + 5:
+            result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟样本不足'}
+            continue
+        indices = np.arange(_FORECAST_WARMUP, limit)
+        indices = indices[np.isfinite(percentile[indices])]
+        if indices.size < _FORECAST_POOL_MIN:
+            result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟样本不足'}
+            continue
+        returns = close[indices + bars] / close[indices] - 1.0
+        valid = np.isfinite(returns)
+        returns = returns[valid]
+        indices = indices[valid]
+        if returns.size < _FORECAST_POOL_MIN:
+            result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟收益样本异常'}
+            continue
+        absolute = np.abs(returns)
+        same = (trend[indices] == current_trend) & (vol_bucket[indices] == current_vol)
+        group = absolute[same]
+        pooled_samples = max(pooled_samples, int(absolute.size))
+        if group.size >= _FORECAST_GROUP_MIN:
+            sample = group
+            source = 'group'
+        elif absolute.size >= _FORECAST_POOL_MIN:
+            sample = absolute
+            source = 'pooled'
+        else:
+            result[int(minutes)] = {'status': 'insufficient', 'reason': '同样形态样本不足'}
+            continue
+        levels = [{'threshold': float(threshold), 'prob': float(np.mean(sample >= float(threshold)))} for threshold in thresholds]
+        p50, p80, p90 = (float(value) for value in np.quantile(sample, [0.5, 0.8, 0.9]))
+        result[int(minutes)] = {'status': 'ok', 'levels': levels, 'p50': p50, 'p80': p80, 'p90': p90, 'samples': int(sample.size), 'source': source}
+        any_ok = True
+    meta = {'_meta': {'status': 'ok' if any_ok else 'insufficient', 'note': '' if any_ok else '可用样本不足，暂不估计波动', 'samples': pooled_samples, 'condition': context['condition']}}
+    if any_ok:
+        meta['_meta']['atr_pct'] = context['current_atr_pct']
+        meta['_meta']['vol_percentile'] = context['current_percentile']
+        meta['_meta']['trend'] = current_trend
     result.update(meta)
     return result
 

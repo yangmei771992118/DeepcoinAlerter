@@ -13,7 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from app.core.formatting import format_price
 from app.core.models import Direction, now_ms
 from app.integration.aitrade_client import AITRADE_TIMEFRAMES, AitradeClient, candles_to_frame
-from app.integration.predictor import FORECAST_HORIZONS, LONG_FORECAST_HORIZONS, analyze, empirical_forecast, forecast_direction_weak, squeeze_state, touch_probabilities
+from app.integration.predictor import FORECAST_HORIZONS, LONG_FORECAST_HORIZONS, analyze, empirical_forecast, forecast_direction_weak, squeeze_state, touch_probabilities, volatility_outlook
 
 CONTEXT_TIMEFRAMES = ('1h', '4h', '1d')
 _FULL_REFRESH_SECONDS = 60.0
@@ -819,7 +819,13 @@ class AitradeWorker(QThread):
                         elif self.timeframe == '5m' and closed_closes:
                             forecast_items = sorted((int(ts) + period_ms, float(close)) for ts, close in closed_closes.items())
                         current_move = self._window_move(primary_display, live_price, window_minutes * 60.0)
-                        results[symbol] = {'frames': frames, 'prediction': prediction, 'last_price': live_price, 'projections': projections, 'proximity': proximity, 'model_health': model_health, 'tick': public_tick, 'stream': {'enabled': self.stream is not None, 'fresh': stream_fresh}, 'latency': latency, 'signal_bar_time': int(prediction.bar_time), 'last_bar_time': last_bar_time, 'received_at': now_ms(), 'volatility': {'window_minutes': window_minutes, 'threshold_pct': threshold_pct, 'adaptive': adaptive, 'sound': sound, 'current_move': current_move}}
+                        outlook_frame = projection_frame if projection_frame is not None else analysis_frames.get(self.timeframe)
+                        outlook_timeframe = projection_timeframe if projection_frame is not None else self.timeframe
+                        if outlook_frame is not None and len(outlook_frame) >= 60:
+                            volatility_view = volatility_outlook(outlook_frame, outlook_timeframe)
+                        else:
+                            volatility_view = {'_meta': {'status': 'insufficient', 'note': 'K 线不足，暂不估计波动', 'samples': 0, 'condition': ''}}
+                        results[symbol] = {'frames': frames, 'prediction': prediction, 'last_price': live_price, 'projections': projections, 'volatility_outlook': volatility_view, 'proximity': proximity, 'model_health': model_health, 'tick': public_tick, 'stream': {'enabled': self.stream is not None, 'fresh': stream_fresh}, 'latency': latency, 'signal_bar_time': int(prediction.bar_time), 'last_bar_time': last_bar_time, 'received_at': now_ms(), 'volatility': {'window_minutes': window_minutes, 'threshold_pct': threshold_pct, 'adaptive': adaptive, 'sound': sound, 'current_move': current_move}}
                         self._record_prediction(symbol, prediction, period_ms)
                         self._settle(symbol, closed_closes, period_ms)
                         self._record_forecast(state, symbol, projections, live_price)

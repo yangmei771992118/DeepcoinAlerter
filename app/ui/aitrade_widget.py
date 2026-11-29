@@ -373,8 +373,11 @@ class AitradeWidget(QWidget):
             self.table.setColumnWidth(column, width)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(44)
+        self.table.verticalHeader().setDefaultSectionSize(46)
+        self.table.horizontalHeader().setHighlightSections(False)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setMinimumHeight(160)
@@ -598,18 +601,30 @@ class AitradeWidget(QWidget):
                 self._rows[symbol] = row
                 for column in range(len(_TABLE_HEADERS)):
                     item = QTableWidgetItem('')
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+                    numeric = column in tuple(_COL_FORECAST.values()) + (_COL_PRICE, _COL_CONFIRM, _COL_THRESHOLD, _COL_CONFIDENCE)
+                    if numeric:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
+                    elif column in (_COL_DIRECTION, _COL_STRUCTURE):
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter)
+                    else:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
                     if column == _COL_PRICE:
-                        font = QFont('Microsoft YaHei UI', 13)
+                        font = QFont('Consolas', 13)
                         font.setBold(True)
                         item.setFont(font)
-                        item.setBackground(QColor('#1b3a5c'))
+                        item.setBackground(QColor('#162b46'))
                     elif column in (_COL_DIRECTION, _COL_CONFIDENCE):
                         font = item.font()
                         font.setBold(True)
                         item.setFont(font)
-                    elif column in tuple(_COL_FORECAST.values()) + (_COL_THRESHOLD,):
-                        item.setFont(QFont('Microsoft YaHei UI', 10))
+                    elif column == _COL_SYMBOL:
+                        font = QFont('Microsoft YaHei UI', 10)
+                        font.setBold(True)
+                        item.setFont(font)
+                    elif column in tuple(_COL_FORECAST.values()):
+                        item.setFont(QFont('Consolas', 9))
+                    elif column in (_COL_CONFIRM, _COL_THRESHOLD):
+                        item.setFont(QFont('Consolas', 10))
                     self.table.setItem(row, column, item)
             symbol_item = self.table.item(row, _COL_SYMBOL)
             symbol_item.setText(symbol.split(':')[-1] if ':' in symbol else symbol)

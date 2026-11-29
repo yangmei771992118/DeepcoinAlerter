@@ -7,6 +7,7 @@ from app.data.store import SQLiteStore
 
 _HEADERS = ['预测周期', '已结算', '平均绝对误差', '方向命中率', '90% 区间覆盖', '平均偏差', '近 50 条误差', '漂移判断']
 _CAL_HEADERS = ['预测周期', '预测上涨概率', '实际上涨比例', '样本数', '校准判断']
+_EFFECT_HEADERS = ['预警类型', '方向', '样本', '15m延续', '30m延续', '60m延续', '15m MFE', '15m MAE', '60m MFE', '60m MAE']
 _DAYS = {'近 1 天': 1, '近 7 天': 7, '近 30 天': 30}
 _HORIZON_ORDER = (5, 10, 15, 30, 60, 180, 360, 1440)
 
@@ -28,7 +29,6 @@ class AitradeHealthWidget(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(60000)
         self._timer.timeout.connect(self.refresh)
-        self._timer.start()
 
     def _build_ui(self) -> 'None':
         layout = QVBoxLayout(self)
@@ -79,6 +79,20 @@ class AitradeHealthWidget(QWidget):
         self.calibration_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         calibration_layout.addWidget(self.calibration_table)
         self.tabs.addTab(calibration_page, '概率校准')
+        effect_page = QWidget()
+        effect_layout = QVBoxLayout(effect_page)
+        effect_note = QLabel('预警效果：统计大幅波动、临近关键位、波动压缩、量价异常预警后 15/30/60 分钟的延续率与平均最大有利/不利波动（MFE/MAE）。延续率=到期价格仍朝预警方向的比例；只统计预警后 1 小时内有 5 分钟 K 线缓存的样本，数据不足的样本会自动跳过。')
+        effect_note.setObjectName('muted')
+        effect_note.setWordWrap(True)
+        effect_layout.addWidget(effect_note)
+        self.effect_table = QTableWidget(0, len(_EFFECT_HEADERS))
+        self.effect_table.setHorizontalHeaderLabels(_EFFECT_HEADERS)
+        self.effect_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.effect_table.verticalHeader().setVisible(False)
+        self.effect_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.effect_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        effect_layout.addWidget(self.effect_table)
+        self.tabs.addTab(effect_page, '预警效果')
         layout.addWidget(self.tabs)
         hint = QLabel('预测只说明“同样形态下历史收益的分布”，不代表这次一定发生；误差统计只使用真实到期数据，不会用浮动价凑结果。')
         hint.setObjectName('muted')
@@ -90,7 +104,12 @@ class AitradeHealthWidget(QWidget):
 
     def showEvent(self, event) -> 'None':
         super().showEvent(event)
+        self._timer.start()
         self.refresh()
+
+    def hideEvent(self, event) -> 'None':
+        self._timer.stop()
+        super().hideEvent(event)
 
     def _refresh_symbols(self) -> 'None':
         try:
@@ -119,6 +138,7 @@ class AitradeHealthWidget(QWidget):
             self.summary_label.setText(f'读取预测样本失败：{exc}')
             self.table.setRowCount(0)
             self.calibration_table.setRowCount(0)
+            self._refresh_alert_effects(days, symbol_filter)
             return
         horizons = health.get('horizons') or {}
         total = int(health.get('total') or 0)
@@ -151,6 +171,50 @@ class AitradeHealthWidget(QWidget):
                     item.setForeground(QColor(colors[column]))
                 self.table.setItem(row, column, item)
         self._refresh_calibration(days, symbol_filter)
+        self._refresh_alert_effects(days, symbol_filter)
+
+    def _refresh_alert_effects(self, days: 'int', symbol: 'str | None') -> 'None':
+        try:
+            rows = self.store.alert_outcomes(days, symbol=symbol)
+        except Exception:
+            self.effect_table.setRowCount(0)
+            return
+        category_labels = {'volatility': '大幅波动', 'proximity': '临近关键位', 'squeeze': '波动压缩', 'volume': '量价异常'}
+        direction_labels = {'up': '上涨', 'down': '下跌'}
+        self.effect_table.setRowCount(len(rows))
+        for row_index, item in enumerate(rows):
+            horizons = item.get('horizons') or {}
+
+            def _hit(minutes: 'int') -> 'str':
+                summary = horizons.get(str(minutes)) or {}
+                if not int(summary.get('samples') or 0):
+                    return '—'
+                return f"{float(summary.get('hit_rate') or 0.0):.1%}"
+
+            def _move(minutes: 'int', key: 'str') -> 'str':
+                summary = horizons.get(str(minutes)) or {}
+                if not int(summary.get('samples') or 0):
+                    return '—'
+                return f"{float(summary.get(key) or 0.0) * 100.0:+.2f}%"
+
+            values = [
+                category_labels.get(str(item.get('category')), str(item.get('category'))),
+                direction_labels.get(str(item.get('direction')), str(item.get('direction'))),
+                str(int(item.get('samples') or 0)),
+                _hit(15), _hit(30), _hit(60),
+                _move(15, 'mfe'), _move(15, 'mae'),
+                _move(60, 'mfe'), _move(60, 'mae'),
+            ]
+            for column, text in enumerate(values):
+                cell = QTableWidgetItem(text)
+                if column in (3, 4, 5) and text != '—':
+                    rate = float(text.rstrip('%')) / 100.0
+                    cell.setForeground(QColor('#22c55e' if rate >= 0.55 else '#ef4444' if rate < 0.45 else '#e2e8f0'))
+                elif column in (6, 8) and text != '—':
+                    cell.setForeground(QColor('#22c55e'))
+                elif column in (7, 9) and text != '—':
+                    cell.setForeground(QColor('#ef4444'))
+                self.effect_table.setItem(row_index, column, cell)
 
     def _refresh_calibration(self, days: 'int', symbol: 'str | None') -> 'None':
         try:

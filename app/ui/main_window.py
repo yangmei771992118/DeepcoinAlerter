@@ -15,6 +15,7 @@ from app.data.store import SQLiteStore
 from app.integration import autostart
 from app.integration.aitrade_client import DEFAULT_SYMBOLS
 from app.integration.aitrade_stream import AitradeStreamWorker
+from app.integration.market_context import DEFAULT_CALENDAR_URL, DEFAULT_GATE_BASE, DEFAULT_NEWS_URL, MarketContextWorker
 from app.integration.updater import DEFAULT_UPDATE_SOURCE, UpdateWorker
 from app.integration.worker import AitradeWorker
 from app.paper.broker import PaperBroker, PaperTradingError
@@ -22,6 +23,8 @@ from app.ui.aitrade_widget import AitradeWidget
 from app.ui.aitrade_history import AitradeHistoryWidget
 from app.ui.aitrade_health import AitradeHealthWidget
 from app.ui.aitrade_backtest import AitradeBacktestWidget
+from app.ui.volatility_widget import VolatilityWidget
+from app.ui.market_intel import MarketIntelWidget
 from app.ui.alerts_widget import AlertsWidget, format_time
 from app.ui.backtest_widget import BacktestWidget
 from app.ui.chart import MarketChart
@@ -80,6 +83,9 @@ HELP_TEXT = '''一、快速开始
 · 最新价卡片与表格“最新价”是唯一视觉主角：表格最新价为 13pt 加粗并带强调底色；两者都按最近一次价格变化实时变绿（上涨 ↑）或变红（下跌 ↓），数据停滞时转灰。选中行使用半透明高亮，不会盖住最新价底色。预测列使用低饱和蓝灰，避免抢视觉。
 · 右栏「预警详情与建议」会根据最近一条预警或当前临近/压缩/涨跌幅状态，给出可执行建议（追不追、止损参考、仓位），并显示 K 线与盘口的数据延迟。
 · 预测价多显示 2 位小数，方便核对短时微小变动；所有预测只作短时参考，不是承诺价。
+· 「波动概率」页用同样形态的历史绝对收益，给出未来 15/30/60 分钟出现 ≥0.5%/1%/2% 波动的概率，以及 P50/P80/P90 典型幅度；它回答“可能有多大波动”，不回答方向，也不是保证。
+· 「市场情报」页接入 Gate 永续公开数据（资金费率、未平仓、15/60 分钟多空爆仓）、ForexFactory 宏观日历和 Cointelegraph RSS。数据来自其他交易所或媒体，只作背景参考；任一接口失败只影响该页，不影响行情与预警。宏观日历支持 http(s) 或本地 JSON 路径，本地 JSON 为数组，字段 title/country/date/impact/forecast/previous；日历接口限流时可改用本地文件。
+· 「模型体检 → 预警效果」统计大幅波动、临近、压缩、量价预警后 15/30/60 分钟的延续率与平均最大有利/不利波动（MFE/MAE）；只统计预警后 1 小时内有 5 分钟 K 线缓存的样本，样本会随运行时间积累。
 · 鼠标移到走势图 K 线上会显示十字线和该根的开高低收、涨跌幅、成交量；移出图表自动隐藏。
 · 只有出现下一根 K 线，上一根才视为已收盘；预判、结算和指标都只使用已收盘 K 线。
 · 波动预警按统计窗口内 K 线的最高/最低价计算最大波动，不再依赖轮询采样点；0/负值、NaN、高低价矛盾或异常跳变的脏数据会被丢弃。
@@ -138,6 +144,7 @@ class MainWindow(QMainWindow):
         self.backtest_worker = None
         self.aitrade_worker = None
         self.aitrade_stream = None
+        self.market_context_worker = None
         self._aitrade_healthy = False
         self._update_worker = None
         self._update_manual = False
@@ -250,6 +257,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.paper_widget, '模拟盘')
         self.aitrade_backtest = AitradeBacktestWidget(default_symbol=(self.aitrade_widget.symbols_edit.text().split(',')[0].strip() or 'BINANCE:ETHUSDT'), default_timeframe=self.aitrade_widget.timeframe_combo.currentText())
         self.tabs.addTab(self.aitrade_backtest, '历史回测')
+        self.volatility_widget = VolatilityWidget()
+        self.tabs.addTab(self.volatility_widget, '波动概率')
+        self.market_intel = MarketIntelWidget()
+        self.tabs.addTab(self.market_intel, '市场情报')
         self.tabs.addTab(self._create_settings_tab(), '设置')
         self.tabs.addTab(self._create_help_tab(), '使用说明')
         self.tabs.setTabVisible(0, False)
@@ -374,6 +385,32 @@ class MainWindow(QMainWindow):
         sound_form.addRow('提示音分类', category_holder)
         sound_form.addRow('全局提醒上限', self.alert_rate_spin)
         layout.addWidget(sound_group)
+        context_group = QGroupBox('市场情报（外部参考）')
+        context_form = QFormLayout(context_group)
+        self.context_enabled = QCheckBox('启用 Gate 永续杠杆/爆仓、宏观日历与新闻')
+        self.context_enabled.setChecked((self.store.get_setting('context_enabled') or '1') == '1')
+        self.context_refresh = QSpinBox()
+        self.context_refresh.setRange(30, 600)
+        try:
+            refresh_value = int(self.store.get_setting('context_refresh') or 60)
+        except ValueError:
+            refresh_value = 60
+        self.context_refresh.setValue(max(30, min(600, refresh_value)))
+        self.context_refresh.setSuffix(' 秒')
+        self.calendar_url_edit = QLineEdit(self.store.get_setting('context_calendar_url') or DEFAULT_CALENDAR_URL)
+        self.calendar_url_edit.setToolTip('可填 http(s) 地址，或本地 JSON 文件路径；接口限流时可改成本地文件。')
+        self.news_url_edit = QLineEdit(self.store.get_setting('context_news_url') or DEFAULT_NEWS_URL)
+        self.gate_base_edit = QLineEdit(self.store.get_setting('context_gate_base') or DEFAULT_GATE_BASE)
+        context_hint = QLabel('数据来自 Gate 永续、ForexFactory 与 Cointelegraph，只作背景参考；任一接口失败只影响「市场情报」页，不影响行情与预警。日历接口限流时，可把本地 JSON 路径填到“宏观日历”。')
+        context_hint.setObjectName('muted')
+        context_hint.setWordWrap(True)
+        context_form.addRow(self.context_enabled)
+        context_form.addRow('刷新间隔', self.context_refresh)
+        context_form.addRow('宏观日历', self.calendar_url_edit)
+        context_form.addRow('新闻 RSS', self.news_url_edit)
+        context_form.addRow('Gate 接口', self.gate_base_edit)
+        context_form.addRow(context_hint)
+        layout.addWidget(context_group)
         config_group = QGroupBox('配置导入 / 导出')
         config_row = QHBoxLayout(config_group)
         export_button = QPushButton('导出配置')
@@ -458,6 +495,7 @@ class MainWindow(QMainWindow):
             self.aitrade_stream.start()
         worker = AitradeWorker(token=token, symbols=symbols, timeframe=parameters['timeframe'], poll_seconds=parameters['poll_seconds'], move_threshold_pct=parameters.get('move_threshold_pct', 1.0), move_window_minutes=parameters.get('move_window_minutes', 5.0), cooldown_seconds=parameters.get('cooldown_seconds', 120.0), store=self.store, symbol_configs=symbol_configs, quiet_range=(quiet_start, quiet_end) if quiet_enabled else None, min_confidence=float(parameters.get('min_confidence', 55.0)), sound_enabled=bool(parameters.get('sound_enabled', True)), stream=self.aitrade_stream if ws_enabled else None, sound_categories=sound_categories, max_alerts_per_minute=max_alerts, parent=self)
         worker.snapshot_ready.connect(self.aitrade_widget.show_snapshot)
+        worker.snapshot_ready.connect(self.volatility_widget.update_snapshot)
         worker.volatility_alert.connect(self._on_aitrade_volatility)
         worker.health_changed.connect(self._on_aitrade_health)
         worker.error_occurred.connect(self.aitrade_widget.show_error)
@@ -466,6 +504,7 @@ class MainWindow(QMainWindow):
         self.aitrade_widget.set_running(True)
         self.aitrade_widget.set_stale(False)
         worker.start()
+        self._start_market_context(symbols)
 
     def _stop_aitrade(self) -> 'None':
         worker = self.aitrade_worker
@@ -475,8 +514,46 @@ class MainWindow(QMainWindow):
                 worker.terminate()
                 worker.wait(1000)
         self._stop_aitrade_stream()
+        self._stop_market_context()
         self.aitrade_widget.set_running(False)
         self.aitrade_widget.set_stale(True)
+        self.volatility_widget.clear()
+        self.market_intel.clear()
+
+    def _start_market_context(self, symbols: 'list[str]') -> 'None':
+        self._stop_market_context()
+        if (self.store.get_setting('context_enabled') or '1') != '1':
+            self.market_intel.clear()
+            self.market_intel.updated_label.setText('市场情报已关闭（可在设置页开启）')
+            return
+        if not symbols:
+            return
+        try:
+            refresh_seconds = int(self.store.get_setting('context_refresh') or 60)
+        except ValueError:
+            refresh_seconds = 60
+        worker = MarketContextWorker(
+            symbols,
+            gate_base=self.store.get_setting('context_gate_base') or DEFAULT_GATE_BASE,
+            calendar_url=self.store.get_setting('context_calendar_url') or DEFAULT_CALENDAR_URL,
+            news_url=self.store.get_setting('context_news_url') or DEFAULT_NEWS_URL,
+            refresh_seconds=refresh_seconds,
+            cache_path=self.config.data_dir / 'market_context_cache.json',
+            parent=self,
+        )
+        worker.context_ready.connect(self.market_intel.update_context)
+        self.market_context_worker = worker
+        self.market_intel.updated_label.setText('正在获取市场情报…')
+        worker.start()
+
+    def _stop_market_context(self) -> 'None':
+        worker = self.market_context_worker
+        self.market_context_worker = None
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            if not worker.wait(3000):
+                worker.terminate()
+                worker.wait(500)
 
     def _stop_aitrade_stream(self) -> 'None':
         stream = self.aitrade_stream
@@ -590,6 +667,13 @@ class MainWindow(QMainWindow):
         self.store.set_setting('aitrade_retention_days', str(self.retention.value()))
         self.store.set_setting('update_url', self.update_url_edit.text().strip())
         self.store.set_setting('aitrade_auto_update', '1' if self.auto_update_check.isChecked() else '0')
+        self.store.set_setting('context_enabled', '1' if self.context_enabled.isChecked() else '0')
+        self.store.set_setting('context_refresh', str(self.context_refresh.value()))
+        self.store.set_setting('context_calendar_url', self.calendar_url_edit.text().strip())
+        self.store.set_setting('context_news_url', self.news_url_edit.text().strip())
+        self.store.set_setting('context_gate_base', self.gate_base_edit.text().strip())
+        if self.aitrade_worker is not None and self.aitrade_worker.isRunning():
+            self._start_market_context(self.aitrade_worker.symbols)
         try:
             self.store.prune_aitrade_events(self.retention.value())
             self.store.prune_forecast_samples(self.retention.value())
@@ -1051,6 +1135,7 @@ class MainWindow(QMainWindow):
                 aitrade.wait(1000)
         self.aitrade_widget.shutdown()
         self._stop_aitrade_stream()
+        self._stop_market_context()
         updater = self._update_worker
         if updater is not None and updater.isRunning():
             updater.terminate()

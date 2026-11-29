@@ -519,6 +519,84 @@ class SQLiteStore:
             cursor = connection.execute('DELETE FROM forecast_samples WHERE id=? AND actual IS NULL', (int(sample_id),))
         return cursor.rowcount > 0
 
+    def _alert_category(self, message: 'str') -> 'str':
+        text = str(message or '')
+        if '临近' in text:
+            return 'proximity'
+        if '压缩' in text:
+            return 'squeeze'
+        if '量价' in text:
+            return 'volume'
+        return 'volatility'
+
+    def alert_outcomes(self, days: 'int' = 7, symbol: 'str | None' = None, limit: 'int' = 1000) -> 'list[dict[str, Any]]':
+        '''统计波动/提前预警后 15/30/60 分钟的延续率与平均最大有利/不利波动。
+
+        用预警时的价格作为基准，读取预警后 1 小时内的 5 分钟本地 K 线；
+        只统计 kind='volatility' 且方向为 up/down 的预警，按消息前缀区分临近/压缩/量价。
+        '''
+        cutoff = now_ms() - max(1, int(days)) * 86400000
+        conditions = ["kind='volatility'", "direction IN ('up', 'down')", 'created_at>=?']
+        parameters: 'list[Any]' = [cutoff]
+        if symbol:
+            conditions.append('symbol=?')
+            parameters.append(symbol)
+        sql = f"SELECT id, symbol, direction, price, message, created_at FROM aitrade_events WHERE {' AND '.join(conditions)} ORDER BY id DESC LIMIT ?"
+        parameters.append(max(50, min(5000, int(limit))))
+        with self._connection() as connection:
+            events = connection.execute(sql, parameters).fetchall()
+            groups: 'dict[tuple[str, str], list[dict[int, dict[str, float]]]]' = {}
+            for event in events:
+                entry = float(event['price'] or 0.0)
+                if entry <= 0:
+                    continue
+                start = int(event['created_at'] // 1000)
+                candles = connection.execute(
+                    "SELECT open_time, high, low, close FROM candles WHERE inst_id=? AND timeframe='5m' AND open_time>=? AND open_time<=? ORDER BY open_time",
+                    (event['symbol'], start, start + 3600),
+                ).fetchall()
+                if not candles:
+                    continue
+                direction = str(event['direction']).lower()
+                category = self._alert_category(event['message'])
+                outcomes: 'dict[int, dict[str, float]]' = {}
+                for minutes in (15, 30, 60):
+                    target = start + minutes * 60
+                    # 选收盘时间最接近目标时刻的 5m K 线，避免把“15 分钟”实际算成 20 分钟。
+                    future = min(candles, key=lambda item: abs(int(item['open_time']) + 300 - target))
+                    path = [item for item in candles if int(item['open_time']) <= int(future['open_time'])]
+                    if not path:
+                        continue
+                    close = float(future['close'])
+                    if direction == 'up':
+                        mfe = max(float(item['high']) for item in path) / entry - 1.0
+                        mae = min(float(item['low']) for item in path) / entry - 1.0
+                        hit = close > entry
+                    else:
+                        mfe = 1.0 - min(float(item['low']) for item in path) / entry
+                        mae = 1.0 - max(float(item['high']) for item in path) / entry
+                        hit = close < entry
+                    outcomes[minutes] = {'hit': 1.0 if hit else 0.0, 'mfe': mfe, 'mae': mae}
+                if outcomes:
+                    groups.setdefault((category, direction), []).append(outcomes)
+        results: 'list[dict[str, Any]]' = []
+        for (category, direction), items in sorted(groups.items()):
+            summary: 'dict[str, Any]' = {'category': category, 'direction': direction, 'samples': len(items), 'horizons': {}}
+            for minutes in (15, 30, 60):
+                values = [item[minutes] for item in items if minutes in item]
+                if not values:
+                    summary['horizons'][str(minutes)] = {'samples': 0}
+                    continue
+                count = len(values)
+                summary['horizons'][str(minutes)] = {
+                    'samples': count,
+                    'hit_rate': sum(value['hit'] for value in values) / count,
+                    'mfe': sum(value['mfe'] for value in values) / count,
+                    'mae': sum(value['mae'] for value in values) / count,
+                }
+            results.append(summary)
+        return results
+
     def forecast_health(self, days: 'int' = 7, recent: 'int' = 50, symbol: 'str | None' = None) -> 'dict[str, Any]':
         '''按预测周期统计平均绝对误差、方向命中率、90% 区间覆盖率与近期漂移（可按品种过滤）。'''
         cutoff = now_ms() - max(1, int(days)) * 86400000
