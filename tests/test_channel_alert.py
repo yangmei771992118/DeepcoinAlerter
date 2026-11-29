@@ -104,11 +104,14 @@ class ChannelAlertTest(unittest.TestCase):
 
     def test_channel_params_flow_into_compute(self):
         with mock.patch.object(worker_module, 'compute_channels', return_value=_channels(len(self.frame))) as mocked:
-            self.worker.set_channel_params({'n1': 30, 'm1': 3.0, 'touch': 0.3, 'count': 3})
+            self.worker.set_channel_params({'n1': 30, 'm1': 3.0, 'touch': 0.3, 'count': 3,
+                                            'rearm': 1.2, 'window': 5})
             self.worker._channel_summary(self.frame)
         kwargs = mocked.call_args.kwargs
         self.assertAlmostEqual(kwargs['touch_atr'], 0.3)
+        self.assertAlmostEqual(kwargs['rearm_atr'], 1.2)
         self.assertEqual(kwargs['resonance_count'], 3)
+        self.assertEqual(kwargs['resonance_window'], 5)
         self.assertEqual(kwargs['levels'][0], ('激进', 30, 3.0))
 
 

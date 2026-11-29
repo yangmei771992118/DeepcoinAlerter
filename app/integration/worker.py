@@ -347,7 +347,9 @@ class AitradeWorker(QThread):
             return None
         state.channel_bar_time = last_bar
         data = compute_channels(frame, touch_atr=self.channel_params['touch'],
+                                rearm_atr=self.channel_params['rearm'],
                                 resonance_count=self.channel_params['count'],
+                                resonance_window=self.channel_params['window'],
                                 levels=levels_from_params(self.channel_params))
         levels = data.get('levels') or []
         resonance = data.get('resonance') or {}
@@ -384,7 +386,9 @@ class AitradeWorker(QThread):
         if frame is None or len(frame) < 60:
             return []
         data = compute_channels(frame, touch_atr=self.channel_params['touch'],
+                                rearm_atr=self.channel_params['rearm'],
                                 resonance_count=self.channel_params['count'],
+                                resonance_window=self.channel_params['window'],
                                 levels=levels_from_params(self.channel_params))
         levels = data.get('levels') or []
         if not levels:

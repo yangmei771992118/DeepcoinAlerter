@@ -445,7 +445,9 @@ class MarketChart(pg.GraphicsLayoutWidget):
     def _draw_atr_channels(self, frame: 'pd.DataFrame', visible: 'pd.DataFrame') -> 'None':
         '''绘制三档 ATR 通道、趋势填充、翻转标记与多级共振提示。'''
         data = compute_channels(frame, touch_atr=self._channel_params['touch'],
+                                rearm_atr=self._channel_params['rearm'],
                                 resonance_count=self._channel_params['count'],
+                                resonance_window=self._channel_params['window'],
                                 levels=levels_from_params(self._channel_params))
         groups = data.get('levels') or []
         times = self._hover_times

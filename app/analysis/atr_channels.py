@@ -191,7 +191,7 @@ CHANNEL_PARAM_DEFAULTS = {
     'n1': 60, 'm1': 6.0,
     'n2': 120, 'm2': 12.0,
     'n3': 240, 'm3': 24.0,
-    'touch': 0.2, 'count': 2,
+    'touch': 0.2, 'rearm': 0.6, 'count': 2, 'window': 2,
     'fill1': True, 'fill2': False, 'fill3': False,
 }
 
@@ -217,6 +217,8 @@ def normalize_params(values: 'dict | None' = None) -> 'dict':
             merged[key] = max(2, int(round(value)))
         elif key == 'count':
             merged[key] = min(3, max(2, int(round(value))))
+        elif key == 'window':
+            merged[key] = max(0, int(round(value)))
         else:
             merged[key] = max(0.01, value)
     return merged

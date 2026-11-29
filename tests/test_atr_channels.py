@@ -216,13 +216,16 @@ class ChannelParamsTest(unittest.TestCase):
         self.assertEqual(normalize_params(None), dict(CHANNEL_PARAM_DEFAULTS))
 
     def test_invalid_values_are_clamped(self):
-        params = normalize_params({'n1': 0, 'm1': -3, 'n2': 12.6, 'count': 9, 'touch': 0, 'n3': 'bad'})
+        params = normalize_params({'n1': 0, 'm1': -3, 'n2': 12.6, 'count': 9, 'touch': 0, 'n3': 'bad',
+                                   'rearm': -1, 'window': -3})
         self.assertEqual(params['n1'], 2)
         self.assertEqual(params['m1'], 0.01)
         self.assertEqual(params['n2'], 13)
         self.assertEqual(params['n3'], CHANNEL_PARAM_DEFAULTS['n3'])
         self.assertEqual(params['count'], 3)
         self.assertEqual(params['touch'], 0.01)
+        self.assertEqual(params['rearm'], 0.01)
+        self.assertEqual(params['window'], 0)
 
     def test_levels_from_params_maps_three_groups(self):
         levels = levels_from_params(normalize_params({'n1': 30, 'm1': 3.0, 'n2': 90, 'm2': 9.0, 'n3': 300, 'm3': 30.0}))
