@@ -11,4 +11,5 @@ venv/
 *.sqlite3
 logs/
 update.json
+DeepcoinAlerter-Setup-*.exe
 爱交易.exe
