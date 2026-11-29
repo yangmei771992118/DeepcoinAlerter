@@ -123,8 +123,21 @@ _FORECAST_WARMUP = 60
 _FORECAST_GROUP_MIN = 40
 _FORECAST_POOL_MIN = 40
 _FORECAST_VOL_WINDOW = 120
-_FORECAST_Q_LOW = 0.1
-_FORECAST_Q_HIGH = 0.9
+_FORECAST_Q_LOW = 0.05
+_FORECAST_Q_HIGH = 0.95
+_FORECAST_DIRECTION_MIN = 0.6
+_FORECAST_RANGE_ONLY = (1440,)
+
+
+def forecast_direction_weak(prob_up: 'float', range_only: 'bool' = False) -> 'bool':
+    '''方向概率不足 60% 或该周期只做区间参考时，视为弱方向。'''
+    if range_only:
+        return True
+    try:
+        prob = max(0.0, min(1.0, float(prob_up)))
+    except (TypeError, ValueError):
+        return True
+    return max(prob, 1.0 - prob) < _FORECAST_DIRECTION_MIN
 _SQUEEZE_WINDOW = 120
 _SQUEEZE_BARS = 6
 _SQUEEZE_THRESHOLD = 0.2
@@ -174,13 +187,15 @@ LONG_FORECAST_HORIZONS: 'tuple[int, ...]' = (30, 60, 180, 360, 1440)
 
 
 def empirical_forecast(frame: 'pd.DataFrame', timeframe: 'str' = '5m', anchor: 'float | None' = None, horizons: 'tuple[int, ...]' = FORECAST_HORIZONS) -> 'dict':
-    '''用历史“同样形态”的收益分布，预测 5 分钟到 24 小时后的中位价、80% 区间与上涨概率。
+    '''用历史“同样形态”的收益分布，预测 5 分钟到 24 小时后的中位价、90% 区间与上涨概率。
 
     形态 = 均线方向（多头/空头/纠缠）× 当前 ATR 占价的历史分位（低/中/高波动）。
     每个周期统计已收盘 K 线在同样形态下、向前 N 分钟的实际收益：
       · 中位收益 → 预测价（比线性外推更抗极端值）
-      · 10%/90% 分位 → 80% 概率区间
+      · 5%/95% 分位 → 90% 概率区间
       · 收益 > 0 的比例 → 上涨概率
+    24 小时方向在历史检验中没有稳定优势，界面只给区间、不展示方向概率；
+    方向概率低于 60% 时标记为弱方向，界面按“震荡”展示。
     样本不足时退回全样本并标注；已收盘 K 线不足或数据异常时明确返回“暂不预测”。
     '''
     context, reason = _forecast_context(frame)
@@ -242,8 +257,10 @@ def empirical_forecast(frame: 'pd.DataFrame', timeframe: 'str' = '5m', anchor: '
         low = max(0.0, base * (1.0 + q_low))
         high = base * (1.0 + q_high)
         prob_up = float(np.mean(sample > 0))
+        weak_direction = max(prob_up, 1.0 - prob_up) < _FORECAST_DIRECTION_MIN
+        range_only = int(minutes) in _FORECAST_RANGE_ONLY
         any_ok = True
-        result[int(minutes)] = {'status': 'ok', 'price': price, 'low': low, 'high': high, 'change_pct': median, 'low_pct': q_low, 'high_pct': q_high, 'median_pct': median, 'prob_up': prob_up, 'samples': used, 'source': source, 'anchor': base}
+        result[int(minutes)] = {'status': 'ok', 'price': price, 'low': low, 'high': high, 'change_pct': median, 'low_pct': q_low, 'high_pct': q_high, 'median_pct': median, 'prob_up': prob_up, 'weak_direction': weak_direction, 'range_only': range_only, 'direction_uncertain': bool(range_only or weak_direction), 'samples': used, 'source': source, 'anchor': base}
     meta = _forecast_meta(timeframe, 'ok' if any_ok else 'insufficient', '' if any_ok else '可用样本不足，暂不预测', pooled_samples, context['condition'])
     if not any_ok:
         return meta

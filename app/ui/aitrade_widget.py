@@ -35,7 +35,7 @@ def _direction_color(prediction) -> 'str':
 
 
 def _direction_card_html(prediction, projections: 'dict | None', model_health: 'dict | None' = None) -> 'str':
-    '''方向卡片：第一行大字给方向，第二行给“什么价位会发生什么”和 10 分钟上涨概率。'''
+    '''方向卡片：第一行大字给方向，第二行给“什么价位会发生什么”和 10 分钟方向概率。'''
     text = _direction_text(prediction)
     color = _direction_color(prediction)
     reference = float(prediction.price or 0.0)
@@ -56,13 +56,16 @@ def _direction_card_html(prediction, projections: 'dict | None', model_health: '
     item = (projections or {}).get(10)
     if isinstance(item, dict) and item.get('status') == 'ok':
         prob = float(item.get('prob_up') or 0)
-        probability = f'{prob:.0%}涨'
+        if item.get('range_only'):
+            probability = '方向不确定'
+        elif item.get('weak_direction'):
+            probability = '10分钟震荡'
+        elif prob >= 0.5:
+            probability = f'{prob:.0%}涨'
+        else:
+            probability = f'{1.0 - prob:.0%}跌'
         if 10 in ((model_health or {}).get('degraded') or []):
             probability += '(漂移)'
-        if prediction.direction == Direction.LONG and prob < 0.45:
-            probability += '(短线偏空)'
-        elif prediction.direction == Direction.SHORT and prob > 0.55:
-            probability += '(短线偏多)'
         condition = probability + ' · ' + condition
     return f"<span style='font-size:21px;font-weight:700;color:{color}'>{text}</span><br/><span style='font-size:11px;color:#94a3b8'>{condition}</span>"
 _TIMEFRAME_SECONDS = {'5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400}
@@ -771,7 +774,13 @@ class AitradeWidget(QWidget):
             item.setToolTip('价格数据异常，暂不预测')
             return
         prob = float(data.get('prob_up') or 0.0)
-        if prob >= 0.5:
+        range_only = bool(data.get('range_only'))
+        weak = bool(data.get('weak_direction'))
+        if range_only:
+            second = '方向不确定'
+        elif weak:
+            second = '震荡'
+        elif prob >= 0.5:
             second = f'{prob:.0%}↑'
         else:
             second = f'{1.0 - prob:.0%}↓'
@@ -779,13 +788,25 @@ class AitradeWidget(QWidget):
         if degraded:
             second += '·漂'
         item.setText(f'{_forecast_price(price)}\n{second}')
-        item.setForeground(QColor('#d6a15f' if degraded else _FORECAST_CELL_COLOR))
+        if degraded:
+            color = '#d6a15f'
+        elif range_only or weak:
+            color = '#94a3b8'
+        else:
+            color = _FORECAST_CELL_COLOR
+        item.setForeground(QColor(color))
         low = float(data.get('low') or 0.0)
         high = float(data.get('high') or 0.0)
         anchor = float(data.get('anchor') or price)
         source = '同形态样本' if data.get('source') == 'group' else '全样本（同形态样本不足）'
         drift_note = '\n模型漂移：近50条误差明显上升，概率已向 50% 收缩' if degraded else ''
-        item.setToolTip(f"{_horizon_label(minutes)}后预测中位价 {_forecast_price(price)}\n较现价 {_forecast_delta(price - anchor, anchor)}\n80% 概率区间 {_forecast_price(low)} ~ {_forecast_price(high)}\n上涨概率 {prob:.0%} · {source} {int(data.get('samples') or 0)} 条{drift_note}\n经验分布预测，不是承诺价")
+        if range_only:
+            probability_note = '24小时方向不具统计优势，仅作区间参考'
+        elif weak:
+            probability_note = f'方向概率 {prob:.0%}，不足 60%，按震荡对待'
+        else:
+            probability_note = f'上涨概率 {prob:.0%}'
+        item.setToolTip(f"{_horizon_label(minutes)}后预测中位价 {_forecast_price(price)}\n较现价 {_forecast_delta(price - anchor, anchor)}\n90% 概率区间 {_forecast_price(low)} ~ {_forecast_price(high)}\n{probability_note} · {source} {int(data.get('samples') or 0)} 条{drift_note}\n经验分布预测，不是承诺价")
 
     def set_stale(self, stale: 'bool') -> 'None':
         self._stale = stale
@@ -929,11 +950,22 @@ class AitradeWidget(QWidget):
             if isinstance(item, dict) and item.get('status') == 'ok':
                 fallback = item.get('fallback_timeframe')
                 suffix = '*' if fallback else ''
-                forecast_lines.append(f"{_short_horizon(minutes)} {format_price(float(item.get('price') or 0))}{suffix}（{float(item.get('prob_up') or 0):.0%}涨）")
+                price = float(item.get('price') or 0)
+                prob = float(item.get('prob_up') or 0)
+                if item.get('range_only'):
+                    low = float(item.get('low') or 0)
+                    high = float(item.get('high') or 0)
+                    forecast_lines.append(f"{_short_horizon(minutes)} {format_price(low)}~{format_price(high)}{suffix}（方向不确定）")
+                elif item.get('weak_direction'):
+                    forecast_lines.append(f"{_short_horizon(minutes)} {format_price(price)}{suffix}（震荡）")
+                else:
+                    label = '涨' if prob >= 0.5 else '跌'
+                    shown = prob if prob >= 0.5 else 1.0 - prob
+                    forecast_lines.append(f"{_short_horizon(minutes)} {format_price(price)}{suffix}（{shown:.0%}{label}）")
         meta = projections.get('_meta') or {}
         if forecast_lines:
             chunks = [' ｜ '.join(forecast_lines[index:index + 4]) for index in range(0, len(forecast_lines), 4)]
-            forecast_text = '预测（经验分布 + 80% 区间，* 为主周期聚合）：\n' + '\n'.join(chunks)
+            forecast_text = '预测（经验分布 + 90% 区间，* 为主周期聚合）：\n' + '\n'.join(chunks)
         else:
             forecast_text = '预测：' + (str(meta.get('note') or '等待样本'))
         watch_lines = [f'支撑 {format_price(prediction.support)} ｜ 阻力 {format_price(prediction.resistance)}', f'预期波动区间（±1.5 ATR）：{format_price(prediction.target_low)} ~ {format_price(prediction.target_high)}', forecast_text]

@@ -13,7 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from app.core.formatting import format_price
 from app.core.models import Direction, now_ms
 from app.integration.aitrade_client import AITRADE_TIMEFRAMES, AitradeClient, candles_to_frame
-from app.integration.predictor import FORECAST_HORIZONS, LONG_FORECAST_HORIZONS, analyze, empirical_forecast, squeeze_state, touch_probabilities
+from app.integration.predictor import FORECAST_HORIZONS, LONG_FORECAST_HORIZONS, analyze, empirical_forecast, forecast_direction_weak, squeeze_state, touch_probabilities
 
 CONTEXT_TIMEFRAMES = ('1h', '4h', '1d')
 _FULL_REFRESH_SECONDS = 60.0
@@ -245,6 +245,14 @@ class AitradeWorker(QThread):
         self._health_cache[symbol] = (now, degraded)
         return degraded
 
+    @staticmethod
+    def _refresh_direction(item: 'dict') -> 'None':
+        '''概率被校准或漂移收缩后，重新标记弱方向，避免界面继续显示旧标签。'''
+        range_only = bool(item.get('range_only'))
+        weak = forecast_direction_weak(item.get('prob_up'), range_only)
+        item['weak_direction'] = weak
+        item['direction_uncertain'] = bool(range_only or weak)
+
     def _apply_degradation(self, projections: 'dict', symbol: 'str') -> 'dict':
         '''漂移周期把上涨概率向 50% 收缩，并在预测单元格标注，避免模型失效还给强提示。'''
         degraded = self._model_health(symbol)
@@ -256,6 +264,7 @@ class AitradeWorker(QThread):
                 prob = float(item.get('prob_up') or 0.5)
                 item['prob_up'] = max(0.05, min(0.95, 0.5 + (prob - 0.5) * 0.5))
                 item['degraded'] = True
+                self._refresh_direction(item)
         return {'degraded': sorted(degraded), 'note': '近期误差上升，概率已向 50% 收缩'}
 
     def _probability_curve(self) -> 'dict':
@@ -292,6 +301,7 @@ class AitradeWorker(QThread):
             item['prob_raw'] = prob
             item['prob_up'] = max(0.05, min(0.95, 0.5 + (actual - 0.5) * 0.9))
             item['prob_calibrated'] = True
+            self._refresh_direction(item)
 
     def _latency_payload(self, display_frame, tick: 'dict') -> 'dict':
         result = {'bar_age_ms': 0, 'tick_age_ms': 0}

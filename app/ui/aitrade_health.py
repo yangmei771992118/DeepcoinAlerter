@@ -5,7 +5,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 from app.data.store import SQLiteStore
 
-_HEADERS = ['预测周期', '已结算', '平均绝对误差', '方向命中率', '80% 区间覆盖', '平均偏差', '近 50 条误差', '漂移判断']
+_HEADERS = ['预测周期', '已结算', '平均绝对误差', '方向命中率', '90% 区间覆盖', '平均偏差', '近 50 条误差', '漂移判断']
 _CAL_HEADERS = ['预测周期', '预测上涨概率', '实际上涨比例', '样本数', '校准判断']
 _DAYS = {'近 1 天': 1, '近 7 天': 7, '近 30 天': 30}
 _HORIZON_ORDER = (5, 10, 15, 30, 60, 180, 360, 1440)
@@ -51,7 +51,7 @@ class AitradeHealthWidget(QWidget):
         bar.addWidget(self.summary_label)
         bar.addStretch()
         layout.addLayout(bar)
-        note = QLabel('体检方式：每次预测都会记录各周期（5 分钟到 24 小时）的中位价与 80% 区间；到期后取第一根已收盘 K 线结算。平均绝对误差越接近 0 越好；80% 区间覆盖应接近 80%（过低说明区间偏窄，过高说明偏宽）；近 50 条误差明显高于更早样本时提示“变差”。样本少于 30 条时不做稳定性判断。概率校准按“预测上涨概率”分桶，对比该桶实际上涨比例；样本满 30 条后，实时预测概率会自动向实际比例校准。')
+        note = QLabel('体检方式：每次预测都会记录各周期（5 分钟到 24 小时）的中位价与 90% 区间；到期后取第一根已收盘 K 线结算。平均绝对误差越接近 0 越好；90% 区间覆盖应接近 90%（过低说明区间偏窄，过高说明偏宽）；近 50 条误差明显高于更早样本时提示“变差”。样本少于 30 条时不做稳定性判断。概率校准按“预测上涨概率”分桶，对比该桶实际上涨比例；样本满 30 条后，实时预测概率会自动向实际比例校准。24 小时方向不具稳定优势，只作区间参考。')
         note.setObjectName('muted')
         note.setWordWrap(True)
         layout.addWidget(note)

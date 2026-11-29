@@ -520,7 +520,7 @@ class SQLiteStore:
         return cursor.rowcount > 0
 
     def forecast_health(self, days: 'int' = 7, recent: 'int' = 50, symbol: 'str | None' = None) -> 'dict[str, Any]':
-        '''按预测周期统计平均绝对误差、方向命中率、80% 区间覆盖率与近期漂移（可按品种过滤）。'''
+        '''按预测周期统计平均绝对误差、方向命中率、90% 区间覆盖率与近期漂移（可按品种过滤）。'''
         cutoff = now_ms() - max(1, int(days)) * 86400000
         conditions = ['actual IS NOT NULL', 'created_at>=?']
         parameters: 'list[Any]' = [cutoff]

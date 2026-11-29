@@ -140,7 +140,7 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self._hide_hover()
 
     def _draw_forecast(self, visible: 'pd.DataFrame', projections: 'dict | None', last_price: 'float | None') -> 'None':
-        '''在最后一根 K 线右侧画出 5/10/15 分钟的预测锥：中位线 + 80% 概率区间。'''
+        '''在最后一根 K 线右侧画出 5/10/15/30/60 分钟的预测锥：中位线 + 90% 概率区间。'''
         if not projections or visible.empty:
             return
         meta = projections.get('_meta') or {}
@@ -178,7 +178,7 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self.price_plot.addItem(lower)
         self.price_plot.addItem(pg.FillBetweenItem(upper, lower, brush=pg.mkBrush(56, 189, 248, 40)))
         self.price_plot.plot(xs, median, pen=pg.mkPen('#7dd3fc', width=2, style=Qt.PenStyle.DashLine))
-        label = pg.TextItem('预测锥 80%', anchor=(1.0, 1.0), color='#7dd3fc')
+        label = pg.TextItem('预测锥 90%', anchor=(1.0, 1.0), color='#7dd3fc')
         label.setPos(xs[-1], highs[-1])
         self.price_plot.addItem(label)
 
