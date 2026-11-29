@@ -19,7 +19,7 @@ import httpx
 from PySide6.QtCore import QThread, Signal
 
 # 默认更新源：填 GitHub 仓库（owner/repo）后，所有安装包无需手动配置即可检查更新。
-DEFAULT_UPDATE_SOURCE = ''
+DEFAULT_UPDATE_SOURCE = 'yangmei771992118/DeepcoinAlerter'
 
 
 class UpdateError(RuntimeError):
