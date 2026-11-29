@@ -13,7 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from app.core.formatting import format_price
 from app.core.models import Direction, now_ms
 from app.integration.aitrade_client import AITRADE_TIMEFRAMES, AitradeClient, candles_to_frame
-from app.integration.predictor import FORECAST_HORIZONS, LONG_FORECAST_HORIZONS, analyze, empirical_forecast, forecast_direction_weak, squeeze_state, touch_probabilities, volatility_outlook
+from app.integration.predictor import FORECAST_HORIZONS, LONG_FORECAST_HORIZONS, analyze, confidence_text, empirical_forecast, forecast_direction_weak, squeeze_state, touch_probabilities, volatility_outlook, wilson_interval
 
 CONTEXT_TIMEFRAMES = ('1h', '4h', '1d')
 _FULL_REFRESH_SECONDS = 60.0
@@ -317,9 +317,9 @@ class AitradeWorker(QThread):
             return ''
         bar_age = float(latency.get('bar_age_ms') or 0.0)
         tick_age = float(latency.get('tick_age_ms') or 0.0)
-        text = f'；数据延迟 K线 {bar_age / 1000:.0f}s'
+        text = f'；最新K线开盘至今 {bar_age / 1000:.0f}s'
         if tick_age:
-            text += f' / 盘口 {tick_age / 1000:.1f}s'
+            text += f' / 盘口延迟 {tick_age / 1000:.1f}s'
         return text
 
     def _alert_allowed(self) -> 'bool':
@@ -502,7 +502,7 @@ class AitradeWorker(QThread):
             self._last_direction[symbol] = None
             return
         observed = prediction.confidence < self.min_confidence
-        event = {'symbol': symbol, 'timeframe': self.timeframe, 'kind': 'predict', 'direction': direction.value, 'confidence': float(prediction.confidence), 'price': float(prediction.price), 'atr_pct': float(prediction.atr_pct), 'bar_time': bar_time, 'due_bar_time': bar_time + _PREDICT_HORIZON_BARS * int(period_ms), 'stance': prediction.stance, 'message': f'{direction.label} · 置信度 {prediction.confidence:.0f}% · {prediction.stance}' + ('（低置信观察）' if observed else ''), 'regime': prediction.regime, 'strength': prediction.strength, 'location': prediction.location, 'notified': 0 if observed else 1, 'created_at': now_ms()}
+        event = {'symbol': symbol, 'timeframe': self.timeframe, 'kind': 'predict', 'direction': direction.value, 'confidence': float(prediction.confidence), 'price': float(prediction.price), 'atr_pct': float(prediction.atr_pct), 'bar_time': bar_time, 'due_bar_time': bar_time + _PREDICT_HORIZON_BARS * int(period_ms), 'stance': prediction.stance, 'message': f'{direction.label} · 置信度 {confidence_text(prediction.confidence)} · {prediction.stance}' + ('（低置信观察）' if observed else ''), 'regime': prediction.regime, 'strength': prediction.strength, 'location': prediction.location, 'notified': 0 if observed else 1, 'created_at': now_ms()}
         try:
             event['id'] = self.store.save_aitrade_event(event)
         except Exception as exc:
@@ -551,54 +551,73 @@ class AitradeWorker(QThread):
                     remaining.append(item)
         self._pending[symbol] = remaining
 
-    def _record_forecast(self, state: '_SymbolState', symbol: 'str', projections: 'dict', live_price: 'float') -> 'None':
-        '''每 5 分钟记录一次 5/10/15 分钟预测，供“模型体检”统计误差与漂移。'''
-        if self.store is None:
+    def _record_forecast(self, state: '_SymbolState', symbol: 'str', projections: 'dict', forecast_items: 'list[tuple[int, float]]') -> 'None':
+        '''每根已收盘 5m K 线最多记录一次；created_at 表示锚点收盘时间。'''
+        if self.store is None or not forecast_items:
             return
         meta = projections.get('_meta') or {}
         if meta.get('status') != 'ok':
             return
-        now = time.monotonic()
-        if state.last_forecast_bar and now - state.last_forecast_bar < 270.0:
+        anchor_time = int(forecast_items[-1][0])
+        anchor = float(forecast_items[-1][1])
+        if anchor_time <= 0 or anchor <= 0 or state.last_forecast_bar >= anchor_time:
             return
-        created = now_ms()
         rows = []
         for minutes, item in projections.items():
             if not isinstance(minutes, int) or not isinstance(item, dict) or item.get('status') != 'ok':
                 continue
-            price = float(item.get('price') or 0.0)
-            if price <= 0:
+            source_anchor = float(item.get('anchor') or 0.0)
+            if source_anchor <= 0:
                 continue
-            rows.append({'symbol': symbol, 'source_timeframe': str(item.get('fallback_timeframe') or meta.get('source') or self.timeframe), 'horizon_minutes': int(minutes), 'anchor': float(live_price), 'predicted': price, 'low': float(item.get('low') or price), 'high': float(item.get('high') or price), 'prob_up': float(item.get('prob_up') or 0.0), 'samples': int(item.get('samples') or 0), 'created_at': created, 'due_at': created + int(minutes) * 60000})
+            ratio = anchor / source_anchor
+            predicted = float(item['price']) * ratio
+            low = float(item['low']) * ratio
+            high = float(item['high']) * ratio
+            if predicted <= 0 or low <= 0 or high <= 0:
+                continue
+            rows.append({'symbol': symbol, 'source_timeframe': str(item.get('fallback_timeframe') or meta.get('source') or self.timeframe), 'horizon_minutes': int(minutes), 'anchor': anchor, 'predicted': predicted, 'low': low, 'high': high, 'prob_up': float(item.get('prob_up') or 0.0), 'samples': int(item.get('samples') or 0), 'created_at': anchor_time, 'due_at': anchor_time + int(minutes) * 60000})
         if not rows:
             return
-        state.last_forecast_bar = now
+        state.last_forecast_bar = anchor_time
         for row in rows:
             try:
-                row['id'] = self.store.save_forecast_sample(row)
+                sample_id = self.store.save_forecast_sample(row)
+                if not sample_id:
+                    continue
+                row['id'] = sample_id
                 self._forecast_pending.append(row)
             except Exception as exc:
                 self.error_occurred.emit(f'{symbol}: 预测样本写入失败 {exc}')
 
     def _settle_forecasts(self, symbol: 'str', closed_items: 'list[tuple[int, float]]') -> 'None':
-        '''用到期后第一根已收盘 K 线的收盘价结算预测样本。'''
+        '''新样本只在目标收盘时刻精确结算；旧的非对齐待结算样本保留原口径。'''
         if self.store is None or not self._forecast_pending or not closed_items:
             return
         pending = [row for row in self._forecast_pending if row.get('symbol') == symbol]
         if not pending:
             return
+        closes = {int(close_time): float(close) for close_time, close in closed_items}
+        latest_time = max(closes)
         remaining = []
         for row in pending:
             due = int(row.get('due_at') or 0)
-            actual = None
-            actual_time = 0
-            for close_time, close in closed_items:
-                if close_time >= due:
-                    actual = close
-                    actual_time = close_time
-                    break
+            aligned = due > 0 and due % 300000 == 0
+            actual = closes.get(due) if aligned else None
+            actual_time = due if actual is not None else 0
+            if not aligned:
+                for close_time, close in closed_items:
+                    if close_time >= due:
+                        actual = close
+                        actual_time = int(close_time)
+                        break
             if actual is None:
-                remaining.append(row)
+                if aligned and latest_time - due > 1800000:
+                    try:
+                        self.store.drop_forecast_sample(int(row['id']))
+                    except Exception:
+                        remaining.append(row)
+                else:
+                    remaining.append(row)
                 continue
             if actual_time - due > 1800000:
                 try:
@@ -645,6 +664,10 @@ class AitradeWorker(QThread):
             settled, hits = int(stats['settled']), int(stats['hits'])
             self._calibration_cache[key] = (now, settled, hits)
         prediction.bucket_samples = settled
+        prediction.bucket_hits = hits
+        interval_low, interval_high = wilson_interval(hits, settled)
+        prediction.confidence_interval_low = float(interval_low * 100.0) if interval_low is not None else 0.0
+        prediction.confidence_interval_high = float(interval_high * 100.0) if interval_high is not None else 0.0
         if settled >= 30:
             calibrated = (hits + 5.0) / (settled + 10.0) * 100.0
             prediction.confidence = max(20.0, min(92.0, calibrated))
@@ -652,9 +675,9 @@ class AitradeWorker(QThread):
             position_note = '≤30% 可用资金' if prediction.confidence >= 70 else '≤20% 可用资金' if prediction.confidence >= 55 else '≤10% 可用资金'
             for index, line in enumerate(prediction.advice):
                 if line.startswith('仓位：'):
-                    prediction.advice[index] = f'仓位：置信度 {prediction.confidence:.0f}%（已按历史校准），建议占用 {position_note}，杠杆 ≤3x'
+                    prediction.advice[index] = f'仓位：置信度 {confidence_text(prediction.confidence)}（已按历史校准），建议占用 {position_note}，杠杆 ≤3x'
                     break
-            prediction.reasons.append(f'置信度校准：同形态历史有效命中 {hits}/{settled}，贝叶斯平滑后约 {calibrated:.0f}%')
+            prediction.reasons.append(f'置信度校准：同形态历史有效命中 {hits}/{settled}，贝叶斯平滑后约 {calibrated:.1f}%')
         else:
             prediction.reasons.append(f'置信度校准中：同形态已结算样本 {settled}/30，暂用规则分')
 
@@ -793,7 +816,8 @@ class AitradeWorker(QThread):
                         # 24 小时级别样本可能不足：用主周期已收盘 K 线补齐缺失的长周期预测，并标注来源。
                         primary_closed = analysis_frames.get(self.timeframe)
                         if primary_closed is not None and len(primary_closed) >= 60:
-                            missing = [horizon for horizon in LONG_FORECAST_HORIZONS if (projections.get(horizon) or {}).get('status') != 'ok']
+                            primary_minutes = int(AITRADE_TIMEFRAMES[self.timeframe] / 60)
+                            missing = [horizon for horizon in LONG_FORECAST_HORIZONS if (projections.get(horizon) or {}).get('status') != 'ok' and horizon % primary_minutes == 0]
                             if missing:
                                 fallback = empirical_forecast(primary_closed, self.timeframe, live_price, tuple(missing))
                                 merged = []
@@ -828,7 +852,7 @@ class AitradeWorker(QThread):
                         results[symbol] = {'frames': frames, 'prediction': prediction, 'last_price': live_price, 'projections': projections, 'volatility_outlook': volatility_view, 'proximity': proximity, 'model_health': model_health, 'tick': public_tick, 'stream': {'enabled': self.stream is not None, 'fresh': stream_fresh}, 'latency': latency, 'signal_bar_time': int(prediction.bar_time), 'last_bar_time': last_bar_time, 'received_at': now_ms(), 'volatility': {'window_minutes': window_minutes, 'threshold_pct': threshold_pct, 'adaptive': adaptive, 'sound': sound, 'current_move': current_move}}
                         self._record_prediction(symbol, prediction, period_ms)
                         self._settle(symbol, closed_closes, period_ms)
-                        self._record_forecast(state, symbol, projections, live_price)
+                        self._record_forecast(state, symbol, projections, forecast_items)
                         self._settle_forecasts(symbol, forecast_items)
                         confirmed = prediction.direction != Direction.NEUTRAL and not getattr(prediction, 'tentative', False)
                         alert = self._check_move(state, symbol, live_price, float(prediction.atr_pct), window_minutes, threshold_pct, sound, primary_display, requested_minutes, confirmed, latency)

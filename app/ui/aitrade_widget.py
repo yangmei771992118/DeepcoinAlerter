@@ -5,10 +5,10 @@ from html import escape as _escape_html
 from PySide6.QtCore import QTime, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QTimeEdit, QVBoxLayout, QWidget)
-from app.core.formatting import format_price, price_decimals
+from app.core.formatting import format_price, price_decimals, round_percent
 from app.core.models import Direction, now_ms
 from app.integration.aitrade_client import AITRADE_TIMEFRAMES, DEFAULT_SYMBOLS
-from app.integration.predictor import Prediction
+from app.integration.predictor import Prediction, confidence_text
 from app.integration.token_finder import TokenFinderWorker
 from app.ui.chart import MarketChart
 from app.ui.sound import play_alert
@@ -32,6 +32,58 @@ def _direction_color(prediction) -> 'str':
     if getattr(prediction, 'tentative', False):
         return _TENTATIVE_COLOR
     return _DIRECTION_COLORS[prediction.direction]
+
+
+def _direction_uncertain(prob_up: 'float') -> 'bool':
+    percent = round_percent(prob_up, from_fraction=True)
+    return 45.0 <= percent <= 55.0
+
+
+def _confidence_tooltip(prediction) -> 'str':
+    if prediction.calibrated:
+        text = f'规则分 {prediction.raw_confidence:.1f}% → 历史校准 {prediction.confidence:.1f}%'
+    else:
+        text = f'规则置信度 {prediction.confidence:.1f}%；样本达到 30 条后才启用历史校准'
+    text += f'\n同形态已结算样本 {prediction.bucket_samples} 条，有效命中 {prediction.bucket_hits} 条'
+    if prediction.bucket_samples > 0 and prediction.confidence_interval_high > 0:
+        text += f'\n95% 命中率误差范围 {prediction.confidence_interval_low:.1f}%–{prediction.confidence_interval_high:.1f}%（Wilson 区间，仅含抽样误差）'
+    else:
+        text += '\n误差范围：样本不足，暂不可估计'
+    return text
+
+
+def _estimated_level_state(value: 'float', status: 'str', side: 'str', live_price: 'float | None') -> 'str':
+    value = float(value or 0.0)
+    if value <= 0:
+        return 'missing'
+    if status == 'confirmed':
+        return 'confirmed'
+    price = float(live_price or 0.0)
+    if price > 0 and ((side == 'support' and price <= value) or (side == 'resistance' and price >= value)):
+        return 'crossed'
+    return 'pending'
+
+
+def _estimated_level_text(value: 'float', state: 'str') -> 'str':
+    if state == 'missing':
+        return '—'
+    if state == 'confirmed':
+        return '已转正式位'
+    text = format_price(value)
+    return f'{text}（已穿越）' if state == 'crossed' else text
+
+
+def _level_value_html(text: 'str', side: 'str', estimated: 'bool' = False, state: 'str' = 'pending') -> 'str':
+    if state == 'crossed':
+        color = '#fbbf24'
+    elif state == 'missing':
+        color = '#94a3b8'
+    elif side == 'support':
+        color = '#86efac' if estimated else '#22c55e'
+    else:
+        color = '#fca5a5' if estimated else '#ef4444'
+    weight = 600 if estimated else 700
+    return f"<span style='color:{color};font-weight:{weight}'>{_escape_html(str(text))}</span>"
 
 
 def _direction_card_html(prediction, projections: 'dict | None', model_health: 'dict | None' = None) -> 'str':
@@ -59,11 +111,11 @@ def _direction_card_html(prediction, projections: 'dict | None', model_health: '
         if item.get('range_only'):
             probability = '方向不确定'
         elif item.get('weak_direction'):
-            probability = '10分钟震荡'
+            probability = '10分钟震荡/方向不明' if _direction_uncertain(prob) else '10分钟震荡'
         elif prob >= 0.5:
-            probability = f'{prob:.0%}涨'
+            probability = f'{round_percent(prob, from_fraction=True):.1f}%涨'
         else:
-            probability = f'{1.0 - prob:.0%}跌'
+            probability = f'{round_percent(1.0 - prob, from_fraction=True):.1f}%跌'
         if 10 in ((model_health or {}).get('degraded') or []):
             probability += '(漂移)'
         condition = probability + ' · ' + condition
@@ -369,7 +421,7 @@ class AitradeWidget(QWidget):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(False)
-        for column, width in ((_COL_SYMBOL, 92), (_COL_PRICE, 96), (_COL_CONFIRM, 80), (_COL_DIRECTION, 60), (_COL_CONFIDENCE, 52), (_COL_THRESHOLD, 100), (_COL_F5, 84), (_COL_F10, 84), (_COL_F15, 84), (_COL_F30, 84), (_COL_F60, 84), (_COL_F180, 84), (_COL_F360, 84), (_COL_F1440, 84), (_COL_STRUCTURE, 58), (_COL_DATA, 62)):
+        for column, width in ((_COL_SYMBOL, 92), (_COL_PRICE, 96), (_COL_CONFIRM, 80), (_COL_DIRECTION, 60), (_COL_CONFIDENCE, 96), (_COL_THRESHOLD, 100), (_COL_F5, 84), (_COL_F10, 84), (_COL_F15, 84), (_COL_F30, 84), (_COL_F60, 84), (_COL_F180, 84), (_COL_F360, 84), (_COL_F1440, 84), (_COL_STRUCTURE, 58), (_COL_DATA, 62)):
             self.table.setColumnWidth(column, width)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.verticalHeader().setVisible(False)
@@ -513,12 +565,14 @@ class AitradeWidget(QWidget):
         self.feed_label.setToolTip(text)
 
     def shutdown(self) -> 'None':
+        self._freshness_timer.stop()
         worker = self._token_worker
         if worker is not None and worker.isRunning():
+            worker.requestInterruption()
             worker.quit()
             if not worker.wait(3000):
                 worker.terminate()
-                worker.wait(1000)
+                worker.wait()
         self._token_worker = None
         shutdown_voice()
 
@@ -665,11 +719,8 @@ class AitradeWidget(QWidget):
             else:
                 tip = '突破回踩已确认，方向信号成立'
             self.table.item(row, _COL_DIRECTION).setToolTip(tip)
-            self.table.item(row, _COL_CONFIDENCE).setText(f'{prediction.confidence:.0f}%')
-            if prediction.calibrated:
-                self.table.item(row, _COL_CONFIDENCE).setToolTip(f'规则分 {prediction.raw_confidence:.0f}% → 历史校准 {prediction.confidence:.0f}%（同形态已结算 {prediction.bucket_samples} 条）')
-            else:
-                self.table.item(row, _COL_CONFIDENCE).setToolTip(f'规则置信度；同形态已结算样本 {prediction.bucket_samples}/30，校准中')
+            self.table.item(row, _COL_CONFIDENCE).setText(confidence_text(prediction.confidence))
+            self.table.item(row, _COL_CONFIDENCE).setToolTip(_confidence_tooltip(prediction))
             self.table.item(row, _COL_THRESHOLD).setText(self._threshold_text(symbol))
             self.table.item(row, _COL_THRESHOLD).setToolTip('带 * 表示按 ATR 自适应；显示“静”表示该品种不播放声音。双击本行可修改。')
             bullish = sum(1 for item in prediction.reads if item.trend > 0)
@@ -685,9 +736,9 @@ class AitradeWidget(QWidget):
                 self._last_direction[symbol] = direction
                 if prediction.confidence >= self.conf_spin.value():
                     label = '偏多' if direction == Direction.LONG else '偏空'
-                    self._append_log(f'【预判】{symbol.split(":")[-1]} {label} 置信 {prediction.confidence:.0f}% 价格 {format_price(prediction.price)} {prediction.stance}')
+                    self._append_log(f'【预判】{symbol.split(":")[-1]} {label} 置信 {confidence_text(prediction.confidence)} 价格 {format_price(prediction.price)} {prediction.stance}')
                     if self.voice_check.isChecked():
-                        speak(f"{_speak_name(symbol)}方向确认，看{'涨' if direction == Direction.LONG else '跌'}，置信度 {prediction.confidence:.0f}%")
+                        speak(f"{_speak_name(symbol)}方向确认，看{'涨' if direction == Direction.LONG else '跌'}，置信度 {prediction.confidence:.1f}%")
         for symbol in self._rows:
             if symbol not in results:
                 payload = self._snapshot.get(symbol)
@@ -791,18 +842,12 @@ class AitradeWidget(QWidget):
         prob = float(data.get('prob_up') or 0.0)
         range_only = bool(data.get('range_only'))
         weak = bool(data.get('weak_direction'))
-        if range_only:
-            second = '方向不确定'
-        elif weak:
-            second = '震荡'
-        elif prob >= 0.5:
-            second = f'{prob:.0%}↑'
-        else:
-            second = f'{1.0 - prob:.0%}↓'
+        low = float(data.get('low') or 0.0)
+        high = float(data.get('high') or 0.0)
+        anchor = float(data.get('anchor') or price)
+        source = '同形态样本' if data.get('source') == 'group' else '全样本（同形态样本不足）'
         degraded = bool(data.get('degraded'))
-        if degraded:
-            second += '·漂'
-        item.setText(f'{_forecast_price(price)}\n{second}')
+        drift_note = '\n模型漂移：近50条误差明显上升，概率已向 50% 收缩' if degraded else ''
         if degraded:
             color = '#d6a15f'
         elif range_only or weak:
@@ -810,17 +855,27 @@ class AitradeWidget(QWidget):
         else:
             color = _FORECAST_CELL_COLOR
         item.setForeground(QColor(color))
-        low = float(data.get('low') or 0.0)
-        high = float(data.get('high') or 0.0)
-        anchor = float(data.get('anchor') or price)
-        source = '同形态样本' if data.get('source') == 'group' else '全样本（同形态样本不足）'
-        drift_note = '\n模型漂移：近50条误差明显上升，概率已向 50% 收缩' if degraded else ''
         if range_only:
-            probability_note = '24小时方向不具统计优势，仅作区间参考'
+            item.setText(f'{_forecast_price(low)}\n~ {_forecast_price(high)}')
+            item.setToolTip(f"{_horizon_label(minutes)}后 90% 概率区间 {_forecast_price(low)} ~ {_forecast_price(high)}\n24小时只给区间，不提供中位价或方向概率 · {source} {int(data.get('samples') or 0)} 条{drift_note}\n经验分布预测，不是承诺价")
+            return
+        if weak and _direction_uncertain(prob):
+            second = '震荡/方向不明'
         elif weak:
-            probability_note = f'方向概率 {prob:.0%}，不足 60%，按震荡对待'
+            second = '震荡'
+        elif prob >= 0.5:
+            second = f'{round_percent(prob, from_fraction=True):.1f}%↑'
         else:
-            probability_note = f'上涨概率 {prob:.0%}'
+            second = f'{round_percent(1.0 - prob, from_fraction=True):.1f}%↓'
+        if degraded:
+            second += '·漂'
+        item.setText(f'{_forecast_price(price)}\n{second}')
+        if _direction_uncertain(prob):
+            probability_note = '上涨概率处于 45.0%–55.0%，震荡/方向不明'
+        elif weak:
+            probability_note = f'方向概率 {round_percent(prob, from_fraction=True):.1f}%，不足 60%，按震荡对待'
+        else:
+            probability_note = f'上涨概率 {round_percent(prob, from_fraction=True):.1f}%'
         item.setToolTip(f"{_horizon_label(minutes)}后预测中位价 {_forecast_price(price)}\n较现价 {_forecast_delta(price - anchor, anchor)}\n90% 概率区间 {_forecast_price(low)} ~ {_forecast_price(high)}\n{probability_note} · {source} {int(data.get('samples') or 0)} 条{drift_note}\n经验分布预测，不是承诺价")
 
     def set_stale(self, stale: 'bool') -> 'None':
@@ -857,7 +912,7 @@ class AitradeWidget(QWidget):
         last = self._last_alerts.get(symbol)
         touch = proximity.get('touch') or {}
         if last:
-            message = str(last.get('message') or '').split('；数据延迟')[0]
+            message = str(last.get('message') or '').split('；最新K线开盘至今')[0]
             if len(message) > 150:
                 message = message[:150] + '…'
             lines.append(f"<b>最近预警</b> {last.get('_seen') or ''}<br/>{_escape_html(message)}")
@@ -893,7 +948,7 @@ class AitradeWidget(QWidget):
         latency = payload.get('latency') or {}
         bar_age = float(latency.get('bar_age_ms') or 0.0) / 1000.0
         tick_age = float(latency.get('tick_age_ms') or 0.0) / 1000.0
-        data_note = f'数据延迟：K线 {bar_age:.0f}s' + (f' / 盘口 {tick_age:.1f}s' if tick_age else '')
+        data_note = f'最新K线开盘至今 {bar_age:.0f}s' + (f' / 盘口延迟 {tick_age:.1f}s' if tick_age else '')
         lines.append(f'<span style="color:#94a3b8">{data_note}；经验统计预判，不构成投资建议</span>')
         return '<br/>'.join(lines)
 
@@ -922,8 +977,26 @@ class AitradeWidget(QWidget):
         tick = payload.get('tick') or {}
         live_price = payload.get('last_price')
         display_price = float(live_price) if live_price else prediction.price
+        estimated_support_state = _estimated_level_state(prediction.estimated_support, prediction.estimated_support_status, 'support', display_price)
+        estimated_resistance_state = _estimated_level_state(prediction.estimated_resistance, prediction.estimated_resistance_status, 'resistance', display_price)
+        estimated_support_text = _estimated_level_text(prediction.estimated_support, estimated_support_state)
+        estimated_resistance_text = _estimated_level_text(prediction.estimated_resistance, estimated_resistance_state)
         if frame is not None and not frame.empty:
-            self.chart.update_market(frame, AITRADE_TIMEFRAMES[prediction.timeframe], None, projections, display_price)
+            self.chart.update_market(
+                frame,
+                AITRADE_TIMEFRAMES[prediction.timeframe],
+                None,
+                projections,
+                display_price,
+                levels={
+                    'support': prediction.support,
+                    'resistance': prediction.resistance,
+                    'estimated_support': prediction.estimated_support,
+                    'estimated_resistance': prediction.estimated_resistance,
+                    'estimated_support_status': estimated_support_state,
+                    'estimated_resistance_status': estimated_resistance_state,
+                },
+            )
         price_color = self._price_colors.get(symbol, '#f8fafc')
         if payload.get('stale') or self._stale:
             price_color = '#94a3b8'
@@ -939,13 +1012,17 @@ class AitradeWidget(QWidget):
             self.direction_card.value.setToolTip(f'多周期分歧、暂无方向；观察区间 {format_price(prediction.watch_low)} ~ {format_price(prediction.watch_high)}')
         else:
             self.direction_card.value.setToolTip('突破回踩已确认，方向信号成立')
-        self.confidence_card.value.setText(f'{prediction.confidence:.0f}%')
-        if prediction.calibrated:
-            self.confidence_card.value.setToolTip(f'按同形态历史命中率校准；规则分 {prediction.raw_confidence:.0f}%，样本 {prediction.bucket_samples} 条')
-        else:
-            self.confidence_card.value.setToolTip(f'规则置信度；同形态已结算样本 {prediction.bucket_samples}/30，校准中')
+        self.confidence_card.value.setText(confidence_text(prediction.confidence))
+        self.confidence_card.value.setToolTip(_confidence_tooltip(prediction))
         self.atr_card.value.setText(f'{format_price(prediction.atr)} / {prediction.atr_pct:.2%}')
-        self.levels_card.value.setText(f'{format_price(prediction.support)} / {format_price(prediction.resistance)}')
+        formal_support = _level_value_html(format_price(prediction.support), 'support')
+        formal_resistance = _level_value_html(format_price(prediction.resistance), 'resistance')
+        estimated_support = _level_value_html(estimated_support_text, 'support', estimated=True, state=estimated_support_state)
+        estimated_resistance = _level_value_html(estimated_resistance_text, 'resistance', estimated=True, state=estimated_resistance_state)
+        self.levels_card.value.setTextFormat(Qt.TextFormat.RichText)
+        self.levels_card.value.setText(f'正式：{formal_support} / {formal_resistance}<br/>预估：{estimated_support} / {estimated_resistance}')
+        status_labels = {'pending': '待确认', 'crossed': '实时价已穿越', 'confirmed': '已转正式位', 'missing': '暂无'}
+        self.levels_card.value.setToolTip(f'正式位：支撑 {format_price(prediction.support)} ｜ 阻力 {format_price(prediction.resistance)}\n预估位：支撑 {estimated_support_text}（{status_labels[estimated_support_state]}）｜ 阻力 {estimated_resistance_text}（{status_labels[estimated_resistance_state]}）\n预估综合近3根摆动点、前一日高低、0.15 ATR缓冲与整数关口，只是候选参考，不承诺固定提前时间。实时价穿越会单独标记；只有预估值与已确认结构位在0.05 ATR内一致，才将原预估值转为正式位。')
         lines = []
         for read in prediction.reads:
             arrow = '▲' if read.trend > 0 else '▼' if read.trend < 0 else '—'
@@ -971,19 +1048,27 @@ class AitradeWidget(QWidget):
                     low = float(item.get('low') or 0)
                     high = float(item.get('high') or 0)
                     forecast_lines.append(f"{_short_horizon(minutes)} {format_price(low)}~{format_price(high)}{suffix}（方向不确定）")
+                elif item.get('weak_direction') and _direction_uncertain(prob):
+                    forecast_lines.append(f"{_short_horizon(minutes)} {format_price(price)}{suffix}（震荡/方向不明）")
                 elif item.get('weak_direction'):
                     forecast_lines.append(f"{_short_horizon(minutes)} {format_price(price)}{suffix}（震荡）")
                 else:
                     label = '涨' if prob >= 0.5 else '跌'
                     shown = prob if prob >= 0.5 else 1.0 - prob
-                    forecast_lines.append(f"{_short_horizon(minutes)} {format_price(price)}{suffix}（{shown:.0%}{label}）")
+                    shown_percent = round_percent(shown, from_fraction=True)
+                    forecast_lines.append(f"{_short_horizon(minutes)} {format_price(price)}{suffix}（{shown_percent:.1f}%{label}）")
         meta = projections.get('_meta') or {}
         if forecast_lines:
             chunks = [' ｜ '.join(forecast_lines[index:index + 4]) for index in range(0, len(forecast_lines), 4)]
             forecast_text = '预测（经验分布 + 90% 区间，* 为主周期聚合）：\n' + '\n'.join(chunks)
         else:
             forecast_text = '预测：' + (str(meta.get('note') or '等待样本'))
-        watch_lines = [f'支撑 {format_price(prediction.support)} ｜ 阻力 {format_price(prediction.resistance)}', f'预期波动区间（±1.5 ATR）：{format_price(prediction.target_low)} ~ {format_price(prediction.target_high)}', forecast_text]
+        watch_lines = [
+            f'正式位：支撑 {format_price(prediction.support)} ｜ 阻力 {format_price(prediction.resistance)}',
+            f"预估位：支撑 {estimated_support_text}（{status_labels[estimated_support_state]}）｜ 阻力 {estimated_resistance_text}（{status_labels[estimated_resistance_state]}）",
+            f'预期波动区间（±1.5 ATR）：{format_price(prediction.target_low)} ~ {format_price(prediction.target_high)}',
+            forecast_text,
+        ]
         touch = proximity.get('touch') or {}
         if touch.get('status') == 'ok':
             up_dist = float(proximity.get('up_distance') or 0.0)

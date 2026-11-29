@@ -16,19 +16,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from app.core.formatting import format_price
+from app.integration.market_context import calendar_title_label, country_label, impact_label, source_label
 
-_GATE_HEADERS = ['品种', '标记价', '资金费率', '未平仓(USD)', '15m OI', '15m 多爆/空爆', '60m 多爆/空爆', '多空比']
+_GATE_HEADERS = ['品种', '标记价', '资金费率', '未平仓(美元)', '15分钟未平仓变化', '15分钟 多爆/空爆', '60分钟 多爆/空爆', '多空比']
 _CALENDAR_HEADERS = ['时间', '国家', '事件', '重要性', '预期', '前值']
 _NEWS_HEADERS = ['时间', '标题', '来源']
 
 
 def _compact_usd(value: 'float') -> 'str':
-    if value >= 1e9:
-        return f'{value / 1e9:.2f}B'
-    if value >= 1e6:
-        return f'{value / 1e6:.1f}M'
-    if value >= 1e3:
-        return f'{value / 1e3:.1f}K'
+    if value >= 1e8:
+        return f'{value / 1e8:.2f}亿'
+    if value >= 1e4:
+        return f'{value / 1e4:.1f}万'
     return f'{value:.0f}'
 
 
@@ -46,8 +45,8 @@ class MarketIntelWidget(QWidget):
         title.setObjectName('sectionTitle')
         layout.addWidget(title)
         note = QLabel(
-            '数据来源：Gate 永续公开接口（资金费率、未平仓、爆仓）、ForexFactory 宏观日历、Cointelegraph RSS。'
-            '这些数据来自其他交易所或媒体，只作背景参考，不代表爱交易行情；爆仓与新闻不保证方向。'
+            '数据来源：Gate 永续公开接口（资金费率、未平仓、爆仓）、ForexFactory 宏观日历；新闻默认聚合金色财经、Odaily星球日报与律动 BlockBeats，英文源仅作兜底。'
+            '日历使用内置离线中英词库，未命中时显示中文类别和英文原名；这些数据只作背景参考，不代表爱交易行情，也不保证方向。'
         )
         note.setObjectName('muted')
         note.setWordWrap(True)
@@ -116,7 +115,7 @@ class MarketIntelWidget(QWidget):
             values = [
                 _symbol_name(item.get('symbol') or ''),
                 format_price(float(item.get('mark_price') or 0.0)),
-                f'{funding:+.4f}% / {interval:.0f}h',
+                f'{funding:+.4f}% / {interval:.0f}小时',
                 _compact_usd(float(item.get('open_interest_usd') or 0.0)),
                 f'{oi_change:+.1f}%',
                 f"多 {_compact_usd(float(item.get('long_liq_15m_usd') or 0.0))} / 空 {_compact_usd(float(item.get('short_liq_15m_usd') or 0.0))}",
@@ -134,19 +133,19 @@ class MarketIntelWidget(QWidget):
     def _fill_calendar(self, rows: 'list[dict]') -> 'None':
         self.calendar_table.setRowCount(len(rows))
         for row_index, item in enumerate(rows):
-            impact = str(item.get('impact') or '')
+            impact = impact_label(item.get('impact'))
             values = [
                 str(item.get('time') or ''),
-                str(item.get('country') or ''),
-                str(item.get('title') or ''),
-                '高' if impact == 'High' else '中',
+                country_label(item.get('country')),
+                calendar_title_label(item.get('title')),
+                impact,
                 str(item.get('forecast') or ''),
                 str(item.get('previous') or ''),
             ]
             for column, text in enumerate(values):
                 cell = QTableWidgetItem(text)
                 if column == 3:
-                    cell.setForeground(QColor('#ef4444' if impact == 'High' else '#f59e0b'))
+                    cell.setForeground(QColor('#ef4444' if impact == '高' else '#f59e0b'))
                 self.calendar_table.setItem(row_index, column, cell)
 
     def _fill_news(self, rows: 'list[dict]') -> 'None':
@@ -154,7 +153,7 @@ class MarketIntelWidget(QWidget):
         for row_index, item in enumerate(rows):
             title = str(item.get('title') or '')
             link = str(item.get('link') or '')
-            values = [str(item.get('time') or ''), title, str(item.get('source') or '')]
+            values = [str(item.get('time') or ''), title, source_label(item.get('source'))]
             for column, text in enumerate(values):
                 cell = QTableWidgetItem(text)
                 if column == 1 and link:

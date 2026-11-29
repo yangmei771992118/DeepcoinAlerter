@@ -20,7 +20,7 @@ def _horizon_label(minutes: 'int') -> 'str':
 
 
 class AitradeHealthWidget(QWidget):
-    '''用到期后第一根 5m 收盘价结算预测样本，展示各周期误差、稳定性与概率校准。'''
+    '''每根 5m 收盘锚定预测，按目标收盘时刻精确结算并展示误差、校准与漂移。'''
 
     def __init__(self, store: 'SQLiteStore', parent=None) -> 'None':
         super().__init__(parent)
@@ -51,7 +51,7 @@ class AitradeHealthWidget(QWidget):
         bar.addWidget(self.summary_label)
         bar.addStretch()
         layout.addLayout(bar)
-        note = QLabel('体检方式：每次预测都会记录各周期（5 分钟到 24 小时）的中位价与 90% 区间；到期后取第一根已收盘 K 线结算。平均绝对误差越接近 0 越好；90% 区间覆盖应接近 90%（过低说明区间偏窄，过高说明偏宽）；近 50 条误差明显高于更早样本时提示“变差”。样本少于 30 条时不做稳定性判断。概率校准按“预测上涨概率”分桶，对比该桶实际上涨比例；样本满 30 条后，实时预测概率会自动向实际比例校准。24 小时方向不具稳定优势，只作区间参考。')
+        note = QLabel('体检方式：新版样本在每根已收盘 5m K 线最多记录一次，以该 K 线收盘价和收盘时间为锚点，并只在目标时刻完全一致的已收盘 K 线上结算；缺少精确目标 K 线的样本不参与误差统计。旧版已结算样本保留作历史参考。平均绝对误差越接近 0 越好；90% 区间覆盖应接近 90%；近 50 条误差明显高于更早样本时提示“变差”，样本少于 30 条时不做稳定性判断。长周期相邻样本仍可能重叠，样本数不等于独立样本数。概率校准按预测上涨概率分桶，对比实际上涨比例；样本满 30 条后才自动校准。24 小时方向不具稳定优势，只作区间参考。')
         note.setObjectName('muted')
         note.setWordWrap(True)
         layout.addWidget(note)

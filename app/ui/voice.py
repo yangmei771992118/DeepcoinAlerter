@@ -33,6 +33,9 @@ class VoiceService:
         self._queue: 'queue.Queue[str | None]' = queue.Queue()
         self._available: 'bool | None' = None
         self._lock = threading.Lock()
+        self._process_lock = threading.Lock()
+        self._process: 'subprocess.Popen | None' = None
+        self._stopping = False
         self._thread = threading.Thread(target=self._loop, daemon=True, name='voice')
         self._thread.start()
 
@@ -43,16 +46,40 @@ class VoiceService:
         if text is not None:
             env['DCA_VOICE_TEXT'] = text
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 ['powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script],
                 env=env,
-                capture_output=True,
-                timeout=timeout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 creationflags=_CREATE_NO_WINDOW,
             )
-            return int(result.returncode)
         except (OSError, subprocess.SubprocessError):
             return 3
+        with self._process_lock:
+            if self._stopping:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                return 3
+            self._process = process
+        try:
+            process.communicate(timeout=timeout)
+            return int(process.returncode)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            return 3
+        except (OSError, subprocess.SubprocessError):
+            if process.poll() is None:
+                process.kill()
+            return 3
+        finally:
+            with self._process_lock:
+                if self._process is process:
+                    self._process = None
 
     def available(self) -> 'bool':
         with self._lock:
@@ -63,6 +90,9 @@ class VoiceService:
     def speak(self, text: 'str') -> 'bool':
         if not text:
             return False
+        with self._process_lock:
+            if self._stopping:
+                return False
         if self._queue.qsize() > 3:
             return False
         self._queue.put(text)
@@ -78,7 +108,26 @@ class VoiceService:
             self._run(_SPEAK, text=text)
 
     def shutdown(self) -> 'None':
+        with self._process_lock:
+            if self._stopping:
+                return
+            self._stopping = True
+            process = self._process
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
         self._queue.put(None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=3)
 
 
 _service: 'VoiceService | None' = None

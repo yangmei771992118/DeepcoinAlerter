@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 from app.core.formatting import format_price
 from app.data.store import SQLiteStore
+from app.integration.predictor import confidence_text
 
 _KIND_LABELS = {'predict': '预判', 'volatility': '波动'}
 _DIRECTION_LABELS = {'long': '多', 'short': '空', 'up': '涨', 'down': '跌'}
@@ -132,7 +133,7 @@ class AitradeHistoryWidget(QWidget):
                 str(event.get('timeframe') or ''),
                 _KIND_LABELS.get(kind, kind),
                 _DIRECTION_LABELS.get(str(event.get('direction')), str(event.get('direction') or '')),
-                f"{float(event.get('confidence') or 0):.0f}%" if kind == 'predict' else '—',
+                confidence_text(float(event.get('confidence') or 0)) if kind == 'predict' else '—',
                 self._format_price(event.get('price')),
                 self._format_change(event),
                 status_text,
@@ -166,7 +167,7 @@ class AitradeHistoryWidget(QWidget):
             pending = int(item.get('pending') or 0)
             rate = f'{hits / settled:.1%}' if settled else '—'
             low, high = self._wilson(hits, settled)
-            interval = f'{low:.0%}–{high:.0%}' if low is not None else '—'
+            interval = f'{low:.1%}–{high:.1%}' if low is not None else '—'
             status = '已校准' if settled >= 30 else f'校准中 {settled}/30'
             values = [str(item.get('timeframe') or ''), _DIRECTION_LABELS.get(str(item.get('direction')), str(item.get('direction') or '')), _REGIME_LABELS.get(str(item.get('regime')), str(item.get('regime') or '')), _STRENGTH_LABELS.get(str(item.get('strength')), str(item.get('strength') or '')), str(settled), str(hits), str(weak), str(misses), str(voids), str(pending), rate, interval, status]
             for column, text in enumerate(values):

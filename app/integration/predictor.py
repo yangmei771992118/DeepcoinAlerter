@@ -5,11 +5,12 @@ v0.9：命中率优先。只有当价格“突破近 20 根高点/低点后回�
 '''
 from __future__ import annotations
 from dataclasses import dataclass, field
+from datetime import datetime
 import math
 import numpy as np
 import pandas as pd
 from app.analysis.indicators import atr, bollinger_bandwidth, ema, rolling_quantile, volume_zscore
-from app.core.formatting import format_price
+from app.core.formatting import format_price, round_percent
 from app.core.models import Direction
 
 _TIMEFRAME_WEIGHTS: 'dict[str, float]' = {'5m': 0.6, '15m': 1.0, '30m': 1.2, '1h': 1.5, '4h': 1.9, '1d': 2.3}
@@ -33,10 +34,79 @@ _FAIL_ATR = 0.5
 _TIMEFRAME_SECONDS = {'5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400}
 
 
+def confidence_text(value: 'float') -> 'str':
+    number = round_percent(value)
+    return '震荡/方向不明' if 45.0 <= number <= 55.0 else f'{number:.1f}%'
+
+
+def wilson_interval(hits: 'int', total: 'int', z: 'float' = 1.96) -> 'tuple[float | None, float | None]':
+    if total <= 0:
+        return (None, None)
+    proportion = hits / total
+    denominator = 1 + z * z / total
+    center = (proportion + z * z / (2 * total)) / denominator
+    margin = z * ((proportion * (1 - proportion) / total + z * z / (4 * total * total)) ** 0.5) / denominator
+    return (max(0.0, center - margin), min(1.0, center + margin))
+
+
 def _max_wait_for(timeframe: 'str') -> 'int':
     '''确认窗口约 1.5 小时，按周期换算成根数，限制在 3~12 根。'''
     seconds = _TIMEFRAME_SECONDS.get(timeframe, 900)
     return max(3, min(12, round(5400 / seconds)))
+
+
+def _round_level_step(price: 'float', atr_value: 'float') -> 'float':
+    target = max(2.0 * atr_value, price * 0.001)
+    if target <= 0:
+        return max(price * 0.001, 1e-8)
+    magnitude = 10 ** math.floor(math.log10(target))
+    fraction = target / magnitude
+    nice = 1.0 if fraction <= 1.0 else 2.5 if fraction <= 2.5 else 5.0 if fraction <= 5.0 else 10.0
+    return magnitude * nice
+
+
+def estimate_key_levels(frame: 'pd.DataFrame', price: 'float', atr_value: 'float') -> 'dict':
+    '''根据已收盘 K 线生成候选支撑/阻力；固定提前量需另行回测，不在此声明。'''
+    if frame is None or frame.empty or price <= 0:
+        return {'support': 0.0, 'resistance': 0.0}
+    atr_value = max(float(atr_value), price * 1e-6)
+    buffer_size = 0.15 * atr_value
+    recent = frame.tail(3).dropna(subset=['high', 'low'])
+    resistance_candidates = []
+    support_candidates = []
+    if not recent.empty:
+        resistance_candidates.append(float(recent['high'].max()) + buffer_size)
+        support_candidates.append(float(recent['low'].min()) - buffer_size)
+
+    dated_rows = []
+    for row in frame.itertuples(index=False):
+        try:
+            moment = datetime.fromtimestamp(float(row.open_time) / 1000.0).astimezone()
+        except (TypeError, ValueError, OSError, OverflowError):
+            continue
+        dated_rows.append((moment.date(), float(row.high), float(row.low)))
+    previous_high = previous_low = None
+    if dated_rows:
+        last_day = dated_rows[-1][0]
+        earlier_days = [day for day, _high, _low in dated_rows if day < last_day]
+        if earlier_days:
+            previous_day = max(earlier_days)
+            rows = [(high, low) for day, high, low in dated_rows if day == previous_day]
+            previous_high = max(high for high, _low in rows)
+            previous_low = min(low for _high, low in rows)
+    if previous_high is not None and math.isfinite(previous_high):
+        resistance_candidates.append(previous_high)
+    if previous_low is not None and math.isfinite(previous_low):
+        support_candidates.append(previous_low)
+
+    step = _round_level_step(price, atr_value)
+    resistance_candidates.append((math.floor(price / step) + 1) * step)
+    support_candidates.append((math.ceil(price / step) - 1) * step)
+    resistance_candidates = [value for value in resistance_candidates if math.isfinite(value) and value > price + 0.05 * atr_value]
+    support_candidates = [value for value in support_candidates if math.isfinite(value) and 0 < value < price - 0.05 * atr_value]
+    resistance = min(resistance_candidates) if resistance_candidates else price + 2.5 * atr_value
+    support = max(support_candidates) if support_candidates else max(price - 2.5 * atr_value, price * 0.001)
+    return {'support': support, 'resistance': resistance}
 
 
 def rsi(close: 'pd.Series', period: 'int' = 14) -> 'pd.Series':
@@ -109,13 +179,20 @@ class Prediction:
     raw_confidence: 'float' = 0.0
     calibrated: 'bool' = False
     bucket_samples: 'int' = 0
+    bucket_hits: 'int' = 0
+    confidence_interval_low: 'float' = 0.0
+    confidence_interval_high: 'float' = 0.0
     tentative: 'bool' = False
     watch_high: 'float' = 0.0
     watch_low: 'float' = 0.0
+    estimated_support: 'float' = 0.0
+    estimated_resistance: 'float' = 0.0
+    estimated_support_status: 'str' = 'missing'
+    estimated_resistance_status: 'str' = 'missing'
 
     @property
     def headline(self) -> 'str':
-        return f'{self.direction.label} · 置信度 {self.confidence:.0f}%'
+        return f'{self.direction.label} · 置信度 {confidence_text(self.confidence)}'
 
 
 _FORECAST_MIN_BARS = 60
@@ -223,7 +300,11 @@ def empirical_forecast(frame: 'pd.DataFrame', timeframe: 'str' = '5m', anchor: '
     any_ok = False
     pooled_samples = 0
     for minutes in horizons:
-        bars = max(1, int(round(float(minutes) / period_minutes)))
+        ratio = float(minutes) / period_minutes
+        bars = int(round(ratio))
+        if bars < 1 or not math.isclose(ratio, bars, rel_tol=0.0, abs_tol=1e-9):
+            result[int(minutes)] = {'status': 'insufficient', 'reason': f'{timeframe} K 线无法精确对齐 {minutes} 分钟预测，需要更低周期数据'}
+            continue
         limit = total_bars - bars
         if limit <= _FORECAST_WARMUP + 5:
             result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟的历史样本不足'}
@@ -551,6 +632,11 @@ def analyze(symbol: 'str', frames: 'dict[str, pd.DataFrame]', primary: 'str' = '
     tentative = False
     watch_high = 0.0
     watch_low = 0.0
+    estimated = estimate_key_levels(primary_frame, price, current_atr)
+    estimated_support = float(estimated['support'])
+    estimated_resistance = float(estimated['resistance'])
+    estimated_support_status = 'pending' if estimated_support > 0 else 'missing'
+    estimated_resistance_status = 'pending' if estimated_resistance > 0 else 'missing'
     if setup is None:
         window = primary_frame.iloc[:-1].tail(_BREAKOUT_LOOKBACK)
         watch_high = float(window['high'].max()) if len(window) else resistance
@@ -625,6 +711,9 @@ def analyze(symbol: 'str', frames: 'dict[str, pd.DataFrame]', primary: 'str' = '
             confidence = max(40.0, min(90.0, confidence))
             position_note = '≤30% 可用资金' if confidence >= 70 else '≤20% 可用资金' if confidence >= 55 else '≤10% 可用资金'
             if sign > 0:
+                if estimated_support > 0 and abs(estimated_support - level) <= 0.05 * current_atr:
+                    level = estimated_support
+                    estimated_support_status = 'confirmed'
                 support = level
                 resistance = max(resistance, price + 1.5 * current_atr)
                 stop_loss = min(retest, level - 0.6 * current_atr)
@@ -634,9 +723,12 @@ def analyze(symbol: 'str', frames: 'dict[str, pd.DataFrame]', primary: 'str' = '
                 advice.append(f'入场：确认 K 线收盘 {format_price(price)}，回踩不破 {format_price(level)} 可分批；跌破回踩低点 {format_price(retest)} 暂停')
                 advice.append(f'止损：{format_price(stop_loss)}（距现价 {(price - stop_loss) / price:.2%}），触发后不补仓、不加仓')
                 advice.append(f'目标：{format_price(take_profit)}（距现价 {(take_profit - price) / price:.2%}），到位先减半仓，剩余用移动止损跟')
-                advice.append(f'仓位：置信度 {confidence:.0f}%，建议占用 {position_note}，杠杆 ≤3x')
+                advice.append(f'仓位：置信度 {confidence_text(confidence)}，建议占用 {position_note}，杠杆 ≤3x')
                 advice.append(f'失效条件：{primary} 收盘跌破 {format_price(invalid_level)}，本次偏多预判作废')
             else:
+                if estimated_resistance > 0 and abs(estimated_resistance - level) <= 0.05 * current_atr:
+                    level = estimated_resistance
+                    estimated_resistance_status = 'confirmed'
                 resistance = level
                 support = min(support, price - 1.5 * current_atr)
                 stop_loss = max(retest, level + 0.6 * current_atr)
@@ -646,7 +738,7 @@ def analyze(symbol: 'str', frames: 'dict[str, pd.DataFrame]', primary: 'str' = '
                 advice.append(f'入场：确认 K 线收盘 {format_price(price)}，反抽不过 {format_price(level)} 可分批；站回反抽高点 {format_price(retest)} 暂停')
                 advice.append(f'止损：{format_price(stop_loss)}（距现价 {(stop_loss - price) / price:.2%}），触发后不补仓、不加仓')
                 advice.append(f'目标：{format_price(take_profit)}（距现价 {(price - take_profit) / price:.2%}），到位先减半仓，剩余用移动止损跟')
-                advice.append(f'仓位：置信度 {confidence:.0f}%，建议占用 {position_note}，杠杆 ≤3x')
+                advice.append(f'仓位：置信度 {confidence_text(confidence)}，建议占用 {position_note}，杠杆 ≤3x')
                 advice.append(f'失效条件：{primary} 收盘站上 {format_price(invalid_level)}，本次偏空预判作废')
             reasons.append(f"近 {setup['bars_since']} 根 K 线突破/跌破 {format_price(level)}，回踩极值 {format_price(retest)} 未失效，最后一根收盘 {format_price(price)} 仍站在确认方向一侧")
             if aligned:
@@ -656,4 +748,4 @@ def analyze(symbol: 'str', frames: 'dict[str, pd.DataFrame]', primary: 'str' = '
     strength = 'strong' if confidence >= 70 else 'weak' if confidence < 55 else 'mid'
     warnings.append('预判基于历史统计规则，不保证未来走势，请自行控制仓位')
     bar_time = int(primary_frame['open_time'].iloc[-1])
-    return Prediction(symbol=symbol, timeframe=primary, direction=direction, score=score, confidence=confidence, price=price, atr=current_atr, atr_pct=primary_read.atr_pct, support=support, resistance=resistance, target_low=price - 1.5 * current_atr, target_high=price + 1.5 * current_atr, stance=stance, advice=advice, stop_loss=stop_loss, take_profit=take_profit, invalid_level=invalid_level, reads=reads, reasons=reasons, warnings=warnings, bar_time=bar_time, regime=regime, location=location, strength=strength, raw_confidence=confidence, tentative=tentative, watch_high=watch_high, watch_low=watch_low)
+    return Prediction(symbol=symbol, timeframe=primary, direction=direction, score=score, confidence=confidence, price=price, atr=current_atr, atr_pct=primary_read.atr_pct, support=support, resistance=resistance, target_low=price - 1.5 * current_atr, target_high=price + 1.5 * current_atr, stance=stance, advice=advice, stop_loss=stop_loss, take_profit=take_profit, invalid_level=invalid_level, reads=reads, reasons=reasons, warnings=warnings, bar_time=bar_time, regime=regime, location=location, strength=strength, raw_confidence=confidence, tentative=tentative, watch_high=watch_high, watch_low=watch_low, estimated_support=estimated_support, estimated_resistance=estimated_resistance, estimated_support_status=estimated_support_status, estimated_resistance_status=estimated_resistance_status)

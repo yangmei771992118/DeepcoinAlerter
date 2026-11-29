@@ -110,5 +110,5 @@ class AitradeBacktestWidget(QWidget):
             worker.requestInterruption()
             if not worker.wait(3000):
                 worker.terminate()
-                worker.wait(1000)
+                worker.wait()
         self._worker = None

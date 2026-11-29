@@ -61,6 +61,8 @@ CREATE INDEX IF NOT EXISTS idx_forecast_samples_created
     ON forecast_samples (created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_forecast_samples_pending
     ON forecast_samples (symbol, actual);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_forecast_samples_anchor
+    ON forecast_samples (symbol, horizon_minutes, created_at);
 '''
 
 
@@ -473,6 +475,7 @@ class SQLiteStore:
         return [dict(row) for row in rows]
 
     def save_forecast_sample(self, sample: 'dict[str, Any]') -> 'int':
+        '''保存锚定预测；新样本的 created_at 为 5m 收盘时间，重复锚点返回 0。'''
         values = (
             str(sample['symbol']),
             str(sample.get('source_timeframe') or '5m'),
@@ -488,9 +491,11 @@ class SQLiteStore:
         )
         with self._connection() as connection:
             cursor = connection.execute(
-                '\n                INSERT INTO forecast_samples (\n                    symbol, source_timeframe, horizon_minutes, anchor, predicted,\n                    low, high, prob_up, samples, created_at, due_at\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ',
+                '\n                INSERT INTO forecast_samples (\n                    symbol, source_timeframe, horizon_minutes, anchor, predicted,\n                    low, high, prob_up, samples, created_at, due_at\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ON CONFLICT(symbol, horizon_minutes, created_at) DO NOTHING\n                ',
                 values,
             )
+            if cursor.rowcount == 0:
+                return 0
             return int(cursor.lastrowid)
 
     def pending_forecast_samples(self, symbol: 'str | None' = None, limit: 'int' = 2000) -> 'list[dict[str, Any]]':

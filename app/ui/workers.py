@@ -34,6 +34,14 @@ class MarketDataWorker(QThread):
     def run(self) -> 'None':
         from app.data.rest_client import DeepcoinRestClient
         client = DeepcoinRestClient(base_url=self.config.rest_base_url, timeout=self.config.request_timeout_seconds)
+        try:
+            self._run(client)
+        finally:
+            close = getattr(client, 'close', None)
+            if callable(close):
+                close()
+
+    def _run(self, client) -> 'None':
         engine = AlertEngine(cooldown_minutes=self.config.alert_cooldown_minutes)
         while self._running and not self.isInterruptionRequested():
             cycle_started = time.monotonic()
@@ -79,9 +87,6 @@ class MarketDataWorker(QThread):
             deadline = time.monotonic() + remaining
             while self._running and time.monotonic() < deadline:
                 self.msleep(200)
-        close = getattr(client, 'close', None)
-        if callable(close):
-            close()
 
 
 class BacktestWorker(QThread):

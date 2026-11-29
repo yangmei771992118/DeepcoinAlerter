@@ -240,7 +240,7 @@ class MarketChart(pg.GraphicsLayoutWidget):
     def hover_state(self) -> 'dict | None':
         return self._hover_state
 
-    def update_market(self, frame: 'pd.DataFrame', timeframe_seconds: 'int', alerts: 'list[Alert] | None'=None, projections: 'dict | None'=None, last_price: 'float | None'=None) -> 'None':
+    def update_market(self, frame: 'pd.DataFrame', timeframe_seconds: 'int', alerts: 'list[Alert] | None'=None, projections: 'dict | None'=None, last_price: 'float | None'=None, levels: 'dict | None'=None) -> 'None':
         was_hovering = self._hover_state is not None
         hover_time = self._hover_state.get('time') if was_hovering else None
         self.price_plot.clear()
@@ -286,6 +286,7 @@ class MarketChart(pg.GraphicsLayoutWidget):
                 scatter = pg.ScatterPlotItem(spots=spots, hoverable=True, tip=(lambda spot: str(spot.data())))
                 self.price_plot.addItem(scatter)
                 self._alert_items.append(scatter)
+        self._draw_key_levels(visible, levels)
         self._draw_forecast(visible, projections, last_price)
         self._draw_last_price(visible, last_price)
         if not was_hovering:
@@ -299,6 +300,44 @@ class MarketChart(pg.GraphicsLayoutWidget):
             self._hide_hover()
         self._overlay.raise_()
         self._overlay.update()
+
+    def _draw_key_levels(self, visible: 'pd.DataFrame', levels: 'dict | None') -> 'None':
+        if not levels or visible.empty:
+            return
+        last_time = float(visible['open_time'].iloc[-1]) / 1000.0
+        definitions = (
+            ('support', '支撑', _UP_COLOR, Qt.PenStyle.SolidLine, False, ''),
+            ('resistance', '阻力', _DOWN_COLOR, Qt.PenStyle.SolidLine, False, ''),
+            ('estimated_support', '预估支撑', _MUTED_COLOR, Qt.PenStyle.DashLine, True, 'estimated_support_status'),
+            ('estimated_resistance', '预估阻力', _MUTED_COLOR, Qt.PenStyle.DashLine, True, 'estimated_resistance_status'),
+        )
+        for key, name, color, style, estimated, status_key in definitions:
+            try:
+                value = float(levels.get(key) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(value) or value <= 0:
+                continue
+            state = str(levels.get(status_key) or 'pending') if estimated else ''
+            if state == 'confirmed':
+                continue
+            if state == 'crossed':
+                name += '·已穿越'
+                color = '#fbbf24'
+            pen = pg.mkPen(QColor(color), width=1, style=style)
+            line = pg.InfiniteLine(pos=value, angle=0, movable=False, pen=pen)
+            line.setZValue(4 if estimated else 3)
+            if estimated:
+                note = '；实时价已穿越，等待重新估算' if state == 'crossed' else '；候选参考位，待确认，不承诺固定提前时间'
+            else:
+                note = '；当前正式关键位，不单独代表方向已确认'
+            line.setToolTip(f'{name} {format_price(value)}{note}')
+            self.price_plot.addItem(line, ignoreBounds=True)
+            label = pg.TextItem(name, anchor=(1.0, 0.0 if '阻力' in name else 1.0), color=color)
+            label.setFont(QFont('Microsoft YaHei UI', 8))
+            label.setPos(last_time, value)
+            label.setZValue(7)
+            self.price_plot.addItem(label, ignoreBounds=True)
 
     def _draw_last_price(self, visible: 'pd.DataFrame', last_price: 'float | None') -> 'None':
         try:

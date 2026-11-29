@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -19,13 +20,154 @@ from app.core.models import now_ms
 
 DEFAULT_GATE_BASE = 'https://api.gateio.ws/api/v4'
 DEFAULT_CALENDAR_URL = 'https://nfs.faireconomy.media/ff_calendar_thisweek.json'
-DEFAULT_NEWS_URL = 'https://cointelegraph.com/rss'
+DEFAULT_NEWS_SOURCES = (
+    'https://api.jinse.com.cn/noah/v2/lives?limit=20&reading=false&source=web&flag=up&id=0&category=0',
+    'https://web-api.odaily.news/newsflash/page?page=1&size=20',
+    'https://rsshub.app/theblockbeats/newsflash',
+)
+LEGACY_DEFAULT_NEWS_URL = 'https://cointelegraph.com/rss'
+DEFAULT_NEWS_URL = ','.join(DEFAULT_NEWS_SOURCES)
 _CALENDAR_CACHE_SECONDS = 3600.0
 _NEWS_CACHE_SECONDS = 600.0
 _CALENDAR_RETRY_SECONDS = 3600.0
 _NEWS_RETRY_SECONDS = 300.0
 _MAX_EVENTS = 30
 _MAX_NEWS = 20
+
+_COUNTRY_LABELS = {
+    'USD': '美国', 'US': '美国', 'EUR': '欧元区', 'EMU': '欧元区', 'CNY': '中国', 'CN': '中国',
+    'JPY': '日本', 'JP': '日本', 'GBP': '英国', 'GB': '英国', 'AUD': '澳大利亚', 'AU': '澳大利亚',
+    'NZD': '新西兰', 'NZ': '新西兰', 'CAD': '加拿大', 'CA': '加拿大', 'CHF': '瑞士', 'CH': '瑞士',
+    'HKD': '中国香港', 'HK': '中国香港', 'SGD': '新加坡', 'SG': '新加坡', 'KRW': '韩国', 'KR': '韩国',
+    'INR': '印度', 'IN': '印度', 'BRL': '巴西', 'BR': '巴西', 'MXN': '墨西哥', 'MX': '墨西哥',
+    'ZAR': '南非', 'ZA': '南非', 'RUB': '俄罗斯', 'RU': '俄罗斯', 'ALL': '全部',
+}
+_IMPACT_LABELS = {'High': '高', 'Medium': '中', 'Low': '低', 'Holiday': '假期', 'Non-Economic': '非经济'}
+_CALENDAR_TRANSLATIONS = {
+    'average hourly earnings m/m': '平均时薪月率',
+    'non-farm employment change': '非农就业人数变化',
+    'non-farm payrolls': '非农就业人数',
+    'unemployment rate': '失业率',
+    'initial jobless claims': '初请失业金人数',
+    'continuing jobless claims': '续请失业金人数',
+    'adp non-farm employment change': 'ADP 非农就业人数变化',
+    'jolts job openings': 'JOLTS 职位空缺',
+    'cpi m/m': '消费者物价指数月率',
+    'cpi y/y': '消费者物价指数年率',
+    'core cpi m/m': '核心消费者物价指数月率',
+    'core cpi y/y': '核心消费者物价指数年率',
+    'ppi m/m': '生产者物价指数月率',
+    'core ppi m/m': '核心生产者物价指数月率',
+    'core pce price index m/m': '核心 PCE 物价指数月率',
+    'pce price index m/m': 'PCE 物价指数月率',
+    'retail sales m/m': '零售销售月率',
+    'core retail sales m/m': '核心零售销售月率',
+    'personal spending m/m': '个人支出月率',
+    'personal income m/m': '个人收入月率',
+    'cb consumer confidence': '谘商会消费者信心指数',
+    'prelim uom consumer sentiment': '密歇根大学消费者信心指数初值',
+    'federal funds rate': '联邦基金利率',
+    'fomc statement': '美联储利率决议声明',
+    'fomc economic projections': '美联储经济预测',
+    'fomc press conference': '美联储新闻发布会',
+    'ecb main refinancing rate': '欧洲央行主要再融资利率',
+    'ecb monetary policy statement': '欧洲央行货币政策声明',
+    'ecb press conference': '欧洲央行新闻发布会',
+    'boe official bank rate': '英国央行官方银行利率',
+    'boj policy rate': '日本央行政策利率',
+    'boj monetary policy statement': '日本央行货币政策声明',
+    'rba cash rate': '澳洲联储现金利率',
+    'rbnz official cash rate': '新西兰联储官方现金利率',
+    'boc overnight rate': '加拿大央行隔夜利率',
+    'snb policy rate': '瑞士央行政策利率',
+    'gdp q/q': '国内生产总值季率',
+    'prelim gdp q/q': '国内生产总值季率初值',
+    'advance gdp q/q': '国内生产总值季率初值',
+    'ism manufacturing pmi': 'ISM 制造业采购经理人指数',
+    'ism services pmi': 'ISM 服务业采购经理人指数',
+    'manufacturing pmi': '制造业采购经理人指数',
+    'services pmi': '服务业采购经理人指数',
+    'composite pmi': '综合采购经理人指数',
+    'durable goods orders m/m': '耐用品订单月率',
+    'core durable goods orders m/m': '核心耐用品订单月率',
+    'industrial production m/m': '工业产出月率',
+    'industrial production y/y': '工业产出年率',
+    'building permits': '营建许可',
+    'housing starts': '新屋开工',
+    'existing home sales': '成屋销售',
+    'new home sales': '新屋销售',
+    'trade balance': '贸易帐',
+    'current account': '经常帐',
+    'crude oil inventories': '原油库存',
+    'natural gas storage': '天然气库存',
+}
+_CALENDAR_CATEGORY_RULES = (
+    ('央行', ('fomc', 'federal funds', 'fed chair', 'ecb', 'boe', 'boj', 'rba', 'rbnz', 'boc', 'snb', 'interest rate', 'monetary policy', 'press conference', 'speaks', 'testifies')),
+    ('就业', ('non-farm', 'payroll', 'employment', 'unemployment', 'jobless', 'jolts', 'wage', 'earnings', 'adp')),
+    ('通胀', ('cpi', 'ppi', 'pce', 'inflation', 'price index', 'producer price')),
+    ('消费', ('retail sales', 'consumer', 'personal spending')),
+    ('房地产', ('housing', 'home sales', 'building permits', 'mortgage')),
+    ('制造业', ('manufacturing', 'durable goods', 'industrial production', 'factory orders')),
+    ('经济增长', ('gdp', 'gross domestic', 'economic growth')),
+    ('贸易', ('trade balance', 'current account', 'imports', 'exports')),
+    ('能源', ('crude oil', 'natural gas', 'inventories')),
+    ('景气指数', ('pmi', 'purchasing managers')),
+    ('财政', ('treasury', 'budget', 'debt')),
+)
+
+
+def country_label(value) -> 'str':
+    raw = str(value or '').strip()
+    return _COUNTRY_LABELS.get(raw.upper(), raw)
+
+
+def impact_label(value) -> 'str':
+    raw = str(value or '').strip()
+    return _IMPACT_LABELS.get(raw, _IMPACT_LABELS.get(raw.title(), raw))
+
+
+def calendar_title_label(value) -> 'str':
+    '''使用离线词库翻译常见事件；未命中时保留英文原名并给出中文类别。'''
+    title = ' '.join(str(value or '').split())
+    key = title.lower()
+    if not title:
+        return ''
+    if re.search(r'[\u4e00-\u9fff]', title):
+        return title
+    translated = _CALENDAR_TRANSLATIONS.get(key)
+    if translated:
+        return translated
+    for category, keywords in _CALENDAR_CATEGORY_RULES:
+        if any(keyword in key for keyword in keywords):
+            return f'{category}｜{title}'
+    return f'宏观事件｜{title}'
+
+
+def source_label(value) -> 'str':
+    raw = str(value or '').strip()
+    lowered = raw.lower()
+    if 'cointelegraph' in lowered:
+        return 'Cointelegraph（英文兜底）'
+    if 'blockbeats' in lowered:
+        return '律动 BlockBeats'
+    if 'odaily' in lowered:
+        return 'Odaily星球日报'
+    if 'jinse' in lowered or '金色' in raw:
+        return '金色财经'
+    return '订阅源' if not raw or raw.upper() == 'RSS' else raw
+
+
+def normalize_news_setting(value) -> 'str':
+    raw = str(value or '').strip()
+    return DEFAULT_NEWS_URL if not raw or raw == LEGACY_DEFAULT_NEWS_URL else raw
+
+
+def _news_urls(value) -> 'list[str]':
+    raw = normalize_news_setting(value)
+    urls = [item.strip() for item in re.split(r'[,;\n]+', raw) if item.strip()]
+    if raw == DEFAULT_NEWS_URL:
+        urls.append(LEGACY_DEFAULT_NEWS_URL)
+    return list(dict.fromkeys(urls))
 
 
 def _float(value, default: 'float' = 0.0) -> 'float':
@@ -52,6 +194,93 @@ def _parse_time(text: 'str') -> 'datetime | None':
     return value.astimezone()
 
 
+def _timestamp_ms(value) -> 'int':
+    if value is None:
+        return now_ms()
+    try:
+        number = float(value)
+        if number > 1e12:
+            return int(number)
+        if number > 1e9:
+            return int(number * 1000)
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    try:
+        moment = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        moment = _parse_time(text)
+    if moment is None:
+        return now_ms()
+    return int(moment.timestamp() * 1000)
+
+
+def _news_entry(title, link, source, timestamp) -> 'dict | None':
+    title = str(title or '').strip()
+    if not title:
+        return None
+    moment_ms = _timestamp_ms(timestamp)
+    return {
+        'timestamp': moment_ms,
+        'time': datetime.fromtimestamp(moment_ms / 1000.0).astimezone().strftime('%m-%d %H:%M'),
+        'title': title,
+        'link': str(link or '').strip(),
+        'source': source_label(source),
+    }
+
+
+def _parse_jinse(data: 'dict') -> 'list[dict]':
+    news = []
+    for group in data.get('list') or []:
+        for item in (group or {}).get('lives') or []:
+            entry = _news_entry(
+                item.get('content_prefix') or item.get('content'),
+                f"https://www.jinse.com.cn/lives/{item.get('id')}.html",
+                '金色财经',
+                item.get('created_at'),
+            )
+            if entry:
+                news.append(entry)
+    return news
+
+
+def _parse_odaily(data: 'dict') -> 'list[dict]':
+    news = []
+    for item in ((data.get('data') or {}).get('list') or []):
+        entry = _news_entry(
+            item.get('title'),
+            f"https://www.odaily.news/newsflash/{item.get('id')}",
+            'Odaily星球日报',
+            item.get('publishTimestamp'),
+        )
+        if entry:
+            news.append(entry)
+    return news
+
+
+def _parse_rss(content: 'bytes', url: 'str') -> 'list[dict]':
+    root = ElementTree.fromstring(content)
+    channel = root.find('channel')
+    raw_source = str(channel.findtext('title') or 'RSS') if channel is not None else 'RSS'
+    source = '律动 BlockBeats' if 'theblockbeats' in url else source_label(raw_source)
+    news = []
+    for item in root.findall('.//item'):
+        entry = _news_entry(item.findtext('title'), item.findtext('link'), source, item.findtext('pubDate'))
+        if entry:
+            news.append(entry)
+    return news
+
+
+def _fetch_news(client: 'httpx.Client', url: 'str') -> 'list[dict]':
+    response = client.get(url)
+    response.raise_for_status()
+    if 'api.jinse.com.cn' in url:
+        return _parse_jinse(response.json())
+    if 'web-api.odaily.news' in url:
+        return _parse_odaily(response.json())
+    return _parse_rss(response.content, url)
+
+
 def _error_message(label: 'str', exc: 'Exception') -> 'str':
     if isinstance(exc, httpx.HTTPStatusError):
         return f'{label}：接口返回 {exc.response.status_code}'
@@ -68,7 +297,7 @@ class MarketContextWorker(QThread):
         self.symbols = list(dict.fromkeys(str(item).strip() for item in symbols if str(item).strip()))
         self.gate_base = (gate_base or DEFAULT_GATE_BASE).rstrip('/')
         self.calendar_url = calendar_url or DEFAULT_CALENDAR_URL
-        self.news_url = news_url or DEFAULT_NEWS_URL
+        self.news_urls = _news_urls(news_url)
         self.refresh_seconds = max(30, min(600, int(refresh_seconds)))
         self.cache_path = Path(cache_path) if cache_path else None
         self._running = True
@@ -236,9 +465,9 @@ class MarketContextWorker(QThread):
                 events.append({
                     'timestamp': int(moment.timestamp() * 1000),
                     'time': moment.strftime('%m-%d %H:%M'),
-                    'country': str(item.get('country') or ''),
-                    'title': str(item.get('title') or ''),
-                    'impact': impact,
+                    'country': country_label(item.get('country')),
+                    'title': calendar_title_label(item.get('title')),
+                    'impact': impact_label(impact),
                     'forecast': str(item.get('forecast') or ''),
                     'previous': str(item.get('previous') or ''),
                 })
@@ -270,51 +499,39 @@ class MarketContextWorker(QThread):
         if now - cached_time < _NEWS_CACHE_SECONDS and cached:
             payload['news'] = cached
             return
-        try:
-            response = client.get(self.news_url)
-            response.raise_for_status()
-            root = ElementTree.fromstring(response.content)
-            channel = root.find('channel')
-            source = str(channel.findtext('title') or 'RSS') if channel is not None else 'RSS'
-            items = root.findall('.//item')
-            news = []
-            for item in items:
-                title = str(item.findtext('title') or '').strip()
-                link = str(item.findtext('link') or '').strip()
-                if not title:
-                    continue
-                moment = None
-                raw_time = str(item.findtext('pubDate') or '').strip()
-                if raw_time:
-                    try:
-                        moment = parsedate_to_datetime(raw_time)
-                    except (TypeError, ValueError):
-                        moment = None
-                if moment is None:
-                    moment = datetime.now().astimezone()
-                elif moment.tzinfo is None:
-                    moment = moment.astimezone()
-                else:
-                    moment = moment.astimezone()
-                news.append({
-                    'timestamp': int(moment.timestamp() * 1000),
-                    'time': moment.strftime('%m-%d %H:%M'),
-                    'title': title,
-                    'link': link,
-                    'source': source,
-                })
-            news.sort(key=lambda entry: entry['timestamp'], reverse=True)
-            news = news[:_MAX_NEWS]
+        primary_urls = [url for url in self.news_urls if url != LEGACY_DEFAULT_NEWS_URL]
+        fallback_urls = [url for url in self.news_urls if url == LEGACY_DEFAULT_NEWS_URL]
+        if not primary_urls:
+            primary_urls, fallback_urls = fallback_urls, []
+        news = []
+        errors = []
+        for url in primary_urls:
+            try:
+                news.extend(_fetch_news(client, url))
+            except Exception as exc:
+                errors.append(_error_message(source_label(url), exc))
+        # 英文源只在默认中文源全部不可用时请求，避免英文新闻抢占中文内容。
+        if not news:
+            for url in fallback_urls:
+                try:
+                    news.extend(_fetch_news(client, url))
+                except Exception as exc:
+                    errors.append(_error_message(source_label(url), exc))
+        if news:
+            unique = {}
+            for entry in sorted(news, key=lambda item: item['timestamp'], reverse=True):
+                unique.setdefault(str(entry.get('link') or entry.get('title')), entry)
+            news = sorted(unique.values(), key=lambda item: item['timestamp'], reverse=True)[:_MAX_NEWS]
             self._news_cache = (now, news)
             self._disk_news = news
             self._news_saved_at = now_ms()
             self._save_disk_cache()
             payload['news'] = news
-        except Exception as exc:
-            self._news_retry_at = now + _NEWS_RETRY_SECONDS
-            fallback = cached or self._disk_news
-            payload['news'] = fallback
-            message = _error_message('新闻', exc)
-            if fallback:
-                message += '（使用上次缓存）'
-            payload['errors'].append(message)
+            return
+        self._news_retry_at = now + _NEWS_RETRY_SECONDS
+        fallback = cached or self._disk_news
+        payload['news'] = fallback
+        message = '；'.join(errors) if errors else '新闻：暂无可用内容'
+        if fallback:
+            message += '（使用上次缓存）'
+        payload['errors'].append(message)
