@@ -7,6 +7,7 @@ from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QIcon
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSpinBox, QSplitter, QSystemTrayIcon, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 from app import __version__
+from app.analysis.atr_channels import normalize_params
 from app.analysis.indicators import atr, ema
 from app.analysis.mtf import candles_to_frame
 from app.config import AppConfig
@@ -261,6 +262,7 @@ class MainWindow(QMainWindow):
         self.aitrade_widget.quiet_check.toggled.connect(self._on_quiet_changed)
         self.aitrade_widget.quiet_start.timeChanged.connect(self._on_quiet_changed)
         self.aitrade_widget.quiet_end.timeChanged.connect(self._on_quiet_changed)
+        self.aitrade_widget.set_channel_params(self._channel_params())
         self.tabs.addTab(self.aitrade_widget, '实时分析')
         self.aitrade_history = AitradeHistoryWidget(self.store)
         self.tabs.addTab(self.aitrade_history, '预警记录')
@@ -387,8 +389,8 @@ class MainWindow(QMainWindow):
             saved_categories = json.loads(self.store.get_setting('aitrade_sound_categories') or '{}')
         except ValueError:
             saved_categories = {}
-        defaults = {'volatility': True, 'proximity': True, 'squeeze': True, 'volume': False}
-        labels = {'volatility': '大幅波动', 'proximity': '临近关键位', 'squeeze': '波动压缩', 'volume': '量价异常'}
+        defaults = {'volatility': True, 'proximity': True, 'squeeze': True, 'volume': False, 'channel': True}
+        labels = {'volatility': '大幅波动', 'proximity': '临近关键位', 'squeeze': '波动压缩', 'volume': '量价异常', 'channel': 'ATR共振'}
         self.sound_category_checks = {}
         category_row = QHBoxLayout()
         for key, label in labels.items():
@@ -409,6 +411,60 @@ class MainWindow(QMainWindow):
         sound_form.addRow('提示音分类', category_holder)
         sound_form.addRow('全局提醒上限', self.alert_rate_spin)
         layout.addWidget(sound_group)
+        channel_group = QGroupBox('ATR通道参数（改动后立即生效）')
+        channel_form = QFormLayout(channel_group)
+        channel_values = self._channel_params()
+        self.channel_spins = {}
+        channel_specs = (
+            ('激进', 'n1', 'm1', 10, 600, 1.0, 12.0),
+            ('保守', 'n2', 'm2', 20, 900, 2.0, 24.0),
+            ('大级别', 'n3', 'm3', 40, 1440, 3.0, 48.0),
+        )
+        for label, nkey, mkey, nmin, nmax, mmin, mmax in channel_specs:
+            nspin = QSpinBox()
+            nspin.setRange(nmin, nmax)
+            nspin.setSingleStep(10)
+            nspin.setSuffix(' 根')
+            nspin.setValue(int(channel_values[nkey]))
+            mspin = QDoubleSpinBox()
+            mspin.setRange(mmin, mmax)
+            mspin.setSingleStep(0.5)
+            mspin.setDecimals(1)
+            mspin.setSuffix(' ×ATR')
+            mspin.setValue(float(channel_values[mkey]))
+            nspin.valueChanged.connect(self._on_channel_params_changed)
+            mspin.valueChanged.connect(self._on_channel_params_changed)
+            self.channel_spins[nkey] = nspin
+            self.channel_spins[mkey] = mspin
+            row = QHBoxLayout()
+            row.addWidget(nspin)
+            row.addWidget(QLabel('周期 × 倍数'))
+            row.addWidget(mspin)
+            row.addStretch()
+            holder = QWidget()
+            holder.setLayout(row)
+            channel_form.addRow(f'{label}通道', holder)
+        self.channel_touch_spin = QDoubleSpinBox()
+        self.channel_touch_spin.setRange(0.05, 1.0)
+        self.channel_touch_spin.setSingleStep(0.05)
+        self.channel_touch_spin.setDecimals(2)
+        self.channel_touch_spin.setSuffix(' ×ATR')
+        self.channel_touch_spin.setValue(float(channel_values['touch']))
+        self.channel_touch_spin.setToolTip('价格进入防线多少 ATR 以内算触碰；缩小时只标注更贴边的触碰。')
+        self.channel_touch_spin.valueChanged.connect(self._on_channel_params_changed)
+        self.channel_count_spin = QSpinBox()
+        self.channel_count_spin.setRange(2, 3)
+        self.channel_count_spin.setSuffix(' 档')
+        self.channel_count_spin.setValue(int(channel_values['count']))
+        self.channel_count_spin.setToolTip('多少档通道同时给出同向信号才算共振；2 档更容易触发，3 档更保守。')
+        self.channel_count_spin.valueChanged.connect(self._on_channel_params_changed)
+        channel_form.addRow('触碰容差', self.channel_touch_spin)
+        channel_form.addRow('共振档数', self.channel_count_spin)
+        channel_hint = QLabel('三档通道用 Wilder ATR 生成，通道只沿有利方向收缩（棘轮）；只有共振支撑/压力或共振翻多/翻空才响铃，单档触碰只画图。节奏偏快可缩短周期或降低倍数，偏稳则相反。')
+        channel_hint.setObjectName('muted')
+        channel_hint.setWordWrap(True)
+        channel_form.addRow(channel_hint)
+        layout.addWidget(channel_group)
         context_group = QGroupBox('市场情报（外部参考）')
         context_form = QFormLayout(context_group)
         self.context_enabled = QCheckBox('启用 Gate 永续杠杆/爆仓、宏观日历与新闻')
@@ -509,6 +565,7 @@ class MainWindow(QMainWindow):
         quiet_start = parameters.get('quiet_start') or '23:00'
         quiet_end = parameters.get('quiet_end') or '07:00'
         sound_categories = self._sound_categories()
+        channel_params = self._channel_params()
         max_alerts = int(self.alert_rate_spin.value())
         for key, value in (('aitrade_token', token), ('aitrade_symbols', ','.join(symbols)), ('aitrade_timeframe', parameters['timeframe']), ('aitrade_poll', str(parameters['poll_seconds'])), ('aitrade_sound', '1' if parameters.get('sound_enabled') else '0'), ('aitrade_voice', '1' if parameters.get('voice_enabled') else '0'), ('aitrade_move_pct', str(parameters.get('move_threshold_pct', 1.0))), ('aitrade_move_window', str(parameters.get('move_window_minutes', 5.0))), ('aitrade_cooldown', str(parameters.get('cooldown_seconds', 120.0))), ('aitrade_symbol_configs', json.dumps(symbol_configs, ensure_ascii=False)), ('aitrade_quiet_enabled', '1' if quiet_enabled else '0'), ('aitrade_quiet_start', quiet_start), ('aitrade_quiet_end', quiet_end), ('aitrade_min_confidence', str(parameters.get('min_confidence', 55.0))), ('aitrade_ws', '1' if ws_enabled else '0'), ('aitrade_sound_categories', json.dumps(sound_categories, ensure_ascii=False)), ('aitrade_alert_rate', str(max_alerts))):
             self.store.set_setting(key, value)
@@ -518,7 +575,7 @@ class MainWindow(QMainWindow):
             self.aitrade_stream.health_changed.connect(self._on_stream_health)
             self.aitrade_widget.set_stream_status(False, '连接中…')
             self.aitrade_stream.start()
-        worker = AitradeWorker(token=token, symbols=symbols, timeframe=parameters['timeframe'], poll_seconds=parameters['poll_seconds'], move_threshold_pct=parameters.get('move_threshold_pct', 1.0), move_window_minutes=parameters.get('move_window_minutes', 5.0), cooldown_seconds=parameters.get('cooldown_seconds', 120.0), store=self.store, symbol_configs=symbol_configs, quiet_range=(quiet_start, quiet_end) if quiet_enabled else None, min_confidence=float(parameters.get('min_confidence', 55.0)), sound_enabled=bool(parameters.get('sound_enabled', True)), stream=self.aitrade_stream if ws_enabled else None, sound_categories=sound_categories, max_alerts_per_minute=max_alerts, parent=self)
+        worker = AitradeWorker(token=token, symbols=symbols, timeframe=parameters['timeframe'], poll_seconds=parameters['poll_seconds'], move_threshold_pct=parameters.get('move_threshold_pct', 1.0), move_window_minutes=parameters.get('move_window_minutes', 5.0), cooldown_seconds=parameters.get('cooldown_seconds', 120.0), store=self.store, symbol_configs=symbol_configs, quiet_range=(quiet_start, quiet_end) if quiet_enabled else None, min_confidence=float(parameters.get('min_confidence', 55.0)), sound_enabled=bool(parameters.get('sound_enabled', True)), stream=self.aitrade_stream if ws_enabled else None, sound_categories=sound_categories, max_alerts_per_minute=max_alerts, channel_params=channel_params, parent=self)
         worker.snapshot_ready.connect(self.aitrade_widget.show_snapshot)
         worker.snapshot_ready.connect(self.volatility_widget.update_snapshot)
         worker.volatility_alert.connect(self._on_aitrade_volatility)
@@ -526,6 +583,7 @@ class MainWindow(QMainWindow):
         worker.error_occurred.connect(self.aitrade_widget.show_error)
         worker.finished.connect((lambda: self.aitrade_widget.set_running(False)))
         self.aitrade_worker = worker
+        self.aitrade_widget.set_channel_params(channel_params)
         self.aitrade_widget.set_running(True)
         self.aitrade_widget.set_stale(False)
         worker.start()
@@ -685,6 +743,7 @@ class MainWindow(QMainWindow):
         self.store.set_setting('context_calendar_url', self.calendar_url_edit.text().strip())
         self.store.set_setting('context_news_url', self.news_url_edit.text().strip())
         self.store.set_setting('context_gate_base', self.gate_base_edit.text().strip())
+        self.store.set_setting('aitrade_channel_params', json.dumps(self._channel_params_from_controls(), ensure_ascii=False))
         if self.aitrade_worker is not None and self.aitrade_worker.isRunning():
             self._start_market_context(self.aitrade_worker.symbols)
         try:
@@ -762,6 +821,30 @@ class MainWindow(QMainWindow):
         worker = self.aitrade_worker
         if worker is not None:
             worker.set_sound_categories(categories)
+
+    def _channel_params(self) -> 'dict':
+        raw = self.store.get_setting('aitrade_channel_params') or ''
+        values = None
+        if raw:
+            try:
+                values = json.loads(raw)
+            except ValueError:
+                values = None
+        return normalize_params(values)
+
+    def _channel_params_from_controls(self) -> 'dict':
+        values = {key: spin.value() for key, spin in self.channel_spins.items()}
+        values['touch'] = self.channel_touch_spin.value()
+        values['count'] = self.channel_count_spin.value()
+        return normalize_params(values)
+
+    def _on_channel_params_changed(self, *_args) -> 'None':
+        values = self._channel_params_from_controls()
+        self.store.set_setting('aitrade_channel_params', json.dumps(values, ensure_ascii=False))
+        self.aitrade_widget.set_channel_params(values)
+        worker = self.aitrade_worker
+        if worker is not None:
+            worker.set_channel_params(values)
 
     def _on_alert_rate_changed(self, value: 'int') -> 'None':
         self.store.set_setting('aitrade_alert_rate', str(int(value)))

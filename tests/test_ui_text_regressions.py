@@ -9,7 +9,7 @@ from app.core.formatting import round_percent
 from app.integration.predictor import confidence_text
 from app.integration.worker import AitradeWorker
 from app.ui.aitrade_widget import (
-    AitradeWidget, _direction_uncertain, _estimated_level_state, _level_value_html,
+    AitradeWidget, _channel_summary_text, _direction_uncertain, _estimated_level_state, _level_value_html,
 )
 
 
@@ -63,6 +63,17 @@ class LevelAndLatencyTextTests(unittest.TestCase):
         text = AitradeWorker._latency_text({'bar_age_ms': 60000, 'tick_age_ms': 1250})
         self.assertEqual(text, '；最新K线开盘至今 60s / 盘口延迟 1.2s')
         self.assertNotIn('数据延迟', text)
+
+    def test_channel_summary_card_text(self):
+        items = [
+            {'name': '激进', 'direction': 'up', 'price': 3312.5},
+            {'name': '保守', 'direction': 'down', 'price': 3399.0},
+            {'name': '大级别', 'direction': 'up', 'price': 0.0},
+            {'name': '无效', 'direction': 'up', 'price': None},
+        ]
+        self.assertEqual(_channel_summary_text(items), '激进支撑 3,312.50 ｜ 保守压力 3,399.00')
+        self.assertEqual(_channel_summary_text([]), '')
+        self.assertEqual(_channel_summary_text(None), '')
 
 
 if __name__ == '__main__':

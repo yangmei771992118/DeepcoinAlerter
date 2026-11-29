@@ -9,7 +9,7 @@ from app.core.formatting import format_price
 from app.data.store import SQLiteStore
 from app.integration.predictor import confidence_text
 
-_KIND_LABELS = {'predict': '预判', 'volatility': '波动'}
+_KIND_LABELS = {'predict': '预判', 'volatility': '波动', 'channel': '通道'}
 _DIRECTION_LABELS = {'long': '多', 'short': '空', 'up': '涨', 'down': '跌'}
 _OUTCOME_LABELS = {'hit': '命中', 'miss': '未中', 'void': '作废', None: '待结算'}
 _OUTCOME_COLORS = {'hit': '#22c55e', 'miss': '#ef4444', 'void': '#94a3b8'}
@@ -37,7 +37,7 @@ class AitradeHistoryWidget(QWidget):
         self.symbol_combo = QComboBox()
         self.symbol_combo.setMinimumWidth(190)
         self.kind_combo = QComboBox()
-        self.kind_combo.addItems(['全部类型', '仅预判', '仅波动'])
+        self.kind_combo.addItems(['全部类型', '仅预判', '仅波动', '仅通道'])
         self.status_combo = QComboBox()
         self.status_combo.addItems(['全部状态', '只看已结算', '只看未结算'])
         self.notify_combo = QComboBox()
@@ -107,7 +107,7 @@ class AitradeHistoryWidget(QWidget):
         self._refresh_symbols()
         symbol = self.symbol_combo.currentText()
         symbol_filter = None if symbol in ('', '全部品种') else symbol
-        kind_filter = {'仅预判': 'predict', '仅波动': 'volatility'}.get(self.kind_combo.currentText())
+        kind_filter = {'仅预判': 'predict', '仅波动': 'volatility', '仅通道': 'channel'}.get(self.kind_combo.currentText())
         outcome_filter = {'只看已结算': 'settled', '只看未结算': 'pending'}.get(self.status_combo.currentText())
         notify_filter = {'仅看提醒': True, '仅看低置信观察': False}.get(self.notify_combo.currentText())
         try:

@@ -8,6 +8,7 @@ from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPicture
 from PySide6.QtWidgets import QGraphicsRectItem, QWidget
 from pyqtgraph import GraphicsObject
+from app.analysis.atr_channels import compute_channels, levels_from_params, normalize_params
 from app.analysis.indicators import atr, ema
 from app.core.formatting import format_price
 from app.core.models import Alert, Direction
@@ -275,12 +276,16 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self.price_plot.vb.sigRangeChanged.connect(self._sync_rect_items)
         self._manual_view = False
         self.price_plot.vb.sigRangeChangedManually.connect(self._on_manual_view)
+        self._channels_enabled = True
+        self._channel_params = normalize_params()
+        self._last_render: 'tuple | None' = None
 
     @property
     def hover_state(self) -> 'dict | None':
         return self._hover_state
 
     def update_market(self, frame: 'pd.DataFrame', timeframe_seconds: 'int', alerts: 'list[Alert] | None'=None, projections: 'dict | None'=None, last_price: 'float | None'=None, levels: 'dict | None'=None) -> 'None':
+        self._last_render = (frame, timeframe_seconds, alerts, projections, last_price, levels)
         was_hovering = self._hover_state is not None
         hover_time = self._hover_state.get('time') if was_hovering else None
         self._clear_drawing_items()
@@ -311,6 +316,8 @@ class MarketChart(pg.GraphicsLayoutWidget):
         ema60 = self.price_plot.plot(times, ema(visible['close'], 60).to_numpy(), pen=pg.mkPen('#f59e0b', width=1.0), name='EMA60')
         ema20.setZValue(-2)
         ema60.setZValue(-2)
+        if self._channels_enabled:
+            self._draw_atr_channels(frame, visible)
         colors = [_UP_COLOR if close >= open_ else _DOWN_COLOR for open_, close in zip(visible['open'], visible['close'])]
         volume = pg.BarGraphItem(x=times, height=visible['volume'].to_numpy(dtype=float), width=timeframe_seconds * 0.62, brushes=[pg.mkBrush(color) for color in colors], pens=[pg.mkPen(None)] * len(colors))
         self.volume_plot.addItem(volume)
@@ -371,6 +378,97 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self._manual_view = False
         self.price_plot.enableAutoRange(axis='xy', enable=True)
         self.volume_plot.enableAutoRange(axis='xy', enable=True)
+
+    def set_channels_enabled(self, enabled: 'bool') -> 'None':
+        '''切换 ATR 通道显示，切换后用上一帧立即重绘。'''
+        enabled = bool(enabled)
+        if enabled == self._channels_enabled:
+            return
+        self._channels_enabled = enabled
+        if self._last_render is not None:
+            self.update_market(*self._last_render)
+
+    def set_channel_params(self, values: 'dict') -> 'None':
+        '''更新 ATR 通道参数并立即重绘。'''
+        self._channel_params = normalize_params(values)
+        if self._channels_enabled and self._last_render is not None:
+            self.update_market(*self._last_render)
+
+    def _add_channel_text(self, x: 'float', y: 'float', text: 'str', color: 'str', above: 'bool' = True) -> 'None':
+        anchor = (0.5, 1.05) if above else (0.5, -0.05)
+        item = pg.TextItem(text, color=color, anchor=anchor)
+        item.setFont(QFont('Microsoft YaHei UI', 8))
+        item.setPos(x, y)
+        item.setZValue(7)
+        self.price_plot.addItem(item, ignoreBounds=True)
+
+    def _add_channel_end_label(self, x: 'float', y: 'float', text: 'str', color: 'str') -> 'None':
+        '''线尾价格标签靠右对齐并加半透明底，避免被右轴裁掉或与K线糊在一起。'''
+        item = pg.TextItem(text, color=color, anchor=(1.0, 0.5), fill=pg.mkBrush(11, 18, 32, 205))
+        item.setFont(QFont('Microsoft YaHei UI', 8))
+        item.setPos(x, y)
+        item.setZValue(7)
+        self.price_plot.addItem(item, ignoreBounds=True)
+
+    def _draw_atr_channels(self, frame: 'pd.DataFrame', visible: 'pd.DataFrame') -> 'None':
+        '''绘制三档 ATR 通道、翻转标记与多级共振提示。'''
+        data = compute_channels(frame, touch_atr=self._channel_params['touch'],
+                                resonance_count=self._channel_params['count'],
+                                levels=levels_from_params(self._channel_params))
+        groups = data.get('levels') or []
+        times = self._hover_times
+        visible_count = len(visible)
+        if times is None or visible_count == 0:
+            return
+        offset = max(0, len(frame) - visible_count)
+        closes = pd.to_numeric(frame['close'], errors='coerce').to_numpy(dtype=float)
+        for group in groups:
+            name = group['name']
+            up = group['up_line'][offset:offset + visible_count]
+            dn = group['dn_line'][offset:offset + visible_count]
+            if np.isfinite(up).any():
+                line = self.price_plot.plot(times, up, pen=pg.mkPen('#00B883', width=2), name=f'{name}支撑')
+                line.setZValue(1.5)
+            if np.isfinite(dn).any():
+                line = self.price_plot.plot(times, dn, pen=pg.mkPen('#E84A54', width=2), name=f'{name}压力')
+                line.setZValue(1.5)
+            for position in np.flatnonzero(group['buy'][offset:offset + visible_count]):
+                price = group['lower'][offset + position]
+                if np.isfinite(price):
+                    self._add_channel_text(float(times[position]), float(price), f'{name}多', '#00B883', above=True)
+            for position in np.flatnonzero(group['sell'][offset:offset + visible_count]):
+                price = group['upper'][offset + position]
+                if np.isfinite(price):
+                    self._add_channel_text(float(times[position]), float(price), f'{name}空', '#E84A54', above=False)
+            last = offset + visible_count - 1
+            if group['direction'][last] == 1 and np.isfinite(group['lower'][last]):
+                text = f'{name}支撑  {format_price(float(group["lower"][last]))}'
+                self._add_channel_end_label(float(times[-1]), float(group['lower'][last]), text, '#00B883')
+            elif group['direction'][last] == -1 and np.isfinite(group['upper'][last]):
+                text = f'{name}压力  {format_price(float(group["upper"][last]))}'
+                self._add_channel_end_label(float(times[-1]), float(group['upper'][last]), text, '#E84A54')
+        resonance = data.get('resonance') or {}
+        marks = (
+            ('support', '共振支撑', '#00B883', True),
+            ('resistance', '共振压力', '#E84A54', False),
+        )
+        for key, text, color, above in marks:
+            flags = resonance.get(key)
+            prices = resonance.get(f'{key}_price')
+            if flags is None or prices is None:
+                continue
+            for position in np.flatnonzero(flags[offset:offset + visible_count]):
+                price = prices[offset + position]
+                if np.isfinite(price):
+                    self._add_channel_text(float(times[position]), float(price), text, color, above=above)
+        for key, text, color, above in (('bull', '共振翻多', '#00B883', True), ('bear', '共振翻空', '#E84A54', False)):
+            flags = resonance.get(key)
+            if flags is None:
+                continue
+            for position in np.flatnonzero(flags[offset:offset + visible_count]):
+                price = closes[offset + position]
+                if np.isfinite(price):
+                    self._add_channel_text(float(times[position]), float(price), text, color, above=above)
 
     def set_drawings_visible(self, visible: 'bool') -> 'None':
         self._draw_visible = bool(visible)

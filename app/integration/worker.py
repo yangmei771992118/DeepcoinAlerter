@@ -10,6 +10,7 @@ from collections import deque
 from datetime import datetime
 import pandas as pd
 from PySide6.QtCore import QThread, Signal
+from app.analysis.atr_channels import compute_channels, levels_from_params, normalize_params
 from app.core.formatting import format_price
 from app.core.models import Direction, now_ms
 from app.integration.aitrade_client import AITRADE_TIMEFRAMES, AitradeClient, candles_to_frame
@@ -85,7 +86,7 @@ def _closed_candles(items: 'list[tuple[int, dict]]') -> 'list[dict]':
 
 class _SymbolState:
 
-    __slots__ = ('raw', 'raw5m', 'last_alert', 'last_full', 'last_incremental', 'last_alert_direction', 'last_alert_magnitude', 'last_forecast_bar', 'early_times', 'squeeze_active')
+    __slots__ = ('raw', 'raw5m', 'last_alert', 'last_full', 'last_incremental', 'last_alert_direction', 'last_alert_magnitude', 'last_forecast_bar', 'early_times', 'squeeze_active', 'channel_bar_time')
 
     def __init__(self, timeframes: 'list[str]') -> 'None':
         self.raw: 'dict[str, dict[int, dict]]' = {item: {} for item in timeframes}
@@ -98,6 +99,7 @@ class _SymbolState:
         self.last_forecast_bar = 0
         self.early_times: 'dict[str, float]' = {}
         self.squeeze_active = False
+        self.channel_bar_time = 0
 
 
 def _minutes_of_day(text: 'str') -> 'int | None':
@@ -114,7 +116,7 @@ class AitradeWorker(QThread):
     health_changed = Signal(bool, str)
     error_occurred = Signal(str)
 
-    def __init__(self, token: 'str', symbols: 'list[str]', timeframe: 'str' = '15m', poll_seconds: 'float' = 5.0, history_limit: 'int' = 400, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, store=None, symbol_configs: 'dict | None' = None, quiet_range: 'tuple[str, str] | None' = None, min_confidence: 'float' = 50.0, sound_enabled: 'bool' = True, stream=None, sound_categories: 'dict | None' = None, max_alerts_per_minute: 'int' = 8, parent=None) -> 'None':
+    def __init__(self, token: 'str', symbols: 'list[str]', timeframe: 'str' = '15m', poll_seconds: 'float' = 5.0, history_limit: 'int' = 400, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, store=None, symbol_configs: 'dict | None' = None, quiet_range: 'tuple[str, str] | None' = None, min_confidence: 'float' = 50.0, sound_enabled: 'bool' = True, stream=None, sound_categories: 'dict | None' = None, max_alerts_per_minute: 'int' = 8, parent=None, channel_params: 'dict | None' = None) -> 'None':
         super().__init__(parent)
         self.token = token
         self.symbols = list(dict.fromkeys(item.strip() for item in symbols if item.strip()))
@@ -130,7 +132,8 @@ class AitradeWorker(QThread):
         self.min_confidence = max(0.0, min(100.0, float(min_confidence)))
         self.sound_enabled = bool(sound_enabled)
         self.stream = stream
-        self.sound_categories = {key: bool(value) for key, value in (sound_categories or {'volatility': True, 'proximity': True, 'squeeze': True, 'volume': False}).items()}
+        self.sound_categories = {key: bool(value) for key, value in (sound_categories or {'volatility': True, 'proximity': True, 'squeeze': True, 'volume': False, 'channel': True}).items()}
+        self.channel_params = normalize_params(channel_params)
         self.max_alerts_per_minute = max(1, int(max_alerts_per_minute))
         self._last_direction: 'dict[str, Direction]' = {}
         self._pending: 'dict[str, list[dict]]' = {}
@@ -151,6 +154,9 @@ class AitradeWorker(QThread):
     def set_sound_categories(self, values: 'dict') -> 'None':
         for key, value in dict(values or {}).items():
             self.sound_categories[str(key)] = bool(value)
+
+    def set_channel_params(self, values: 'dict') -> 'None':
+        self.channel_params = normalize_params(values)
 
     def set_alert_rate_limit(self, value: 'int') -> 'None':
         self.max_alerts_per_minute = max(1, int(value))
@@ -328,6 +334,70 @@ class AitradeWorker(QThread):
         while self._alert_times and now - self._alert_times[0] > _ALERT_RATE_WINDOW:
             self._alert_times.popleft()
         return len(self._alert_times) < self.max_alerts_per_minute
+
+    def _channel_alert(self, state: '_SymbolState', symbol: 'str', frame, latency: 'dict | None' = None) -> 'dict | None':
+        '''三档 ATR 通道：仅在多级共振或共振翻转时提醒，且每根已收盘 K 线最多一次。'''
+        if frame is None or len(frame) < 60:
+            return None
+        last_bar = int(frame['open_time'].iloc[-1])
+        if state.channel_bar_time <= 0:
+            state.channel_bar_time = last_bar
+            return None
+        if last_bar <= state.channel_bar_time:
+            return None
+        state.channel_bar_time = last_bar
+        data = compute_channels(frame, touch_atr=self.channel_params['touch'],
+                                resonance_count=self.channel_params['count'],
+                                levels=levels_from_params(self.channel_params))
+        levels = data.get('levels') or []
+        resonance = data.get('resonance') or {}
+        if not levels or not resonance:
+            return None
+        index = int(data['length']) - 1
+        short = symbol.split(':')[-1]
+        price = float(frame['close'].iloc[-1])
+        bull_names = [group['name'] for group in levels if group['direction'][index] == 1]
+        bear_names = [group['name'] for group in levels if group['direction'][index] == -1]
+        common = {'symbol': symbol, 'timeframe': self.timeframe, 'price': price, 'category': 'channel',
+                  'window_minutes': 0, 'start_price': price, 'change_pct': 0.0, 'abs_change': 0.0,
+                  'threshold_pct': 0.0, 'actionable': True, 'quiet': self._in_quiet_hours(),
+                  'sound': self._sound_enabled_for(symbol, 'channel'), 'latency': dict(latency or {})}
+        note = '；仅基于已收盘K线，不构成入场信号'
+        if resonance['bull'][index]:
+            return {**common, 'direction': 'up', 'title': f'{short} ATR共振翻多',
+                    'message': f"{short} ATR通道共振翻多：{len(bull_names)} 档同向（{'/'.join(bull_names) or '—'}），关注回踩 {format_price(price)} 附近的确认{note}"}
+        if resonance['bear'][index]:
+            return {**common, 'direction': 'down', 'title': f'{short} ATR共振翻空',
+                    'message': f"{short} ATR通道共振翻空：{len(bear_names)} 档同向（{'/'.join(bear_names) or '—'}），反抽不过再顺势观察{note}"}
+        if resonance['support'][index]:
+            level_price = float(resonance['support_price'][index])
+            return {**common, 'direction': 'up', 'title': f'{short} ATR共振支撑 {format_price(level_price)}',
+                    'message': f"{short} 多级共振支撑：{len(bull_names)} 档同向（{'/'.join(bull_names)}），最低触及 {format_price(level_price)} 且收盘未跌破{note}"}
+        if resonance['resistance'][index]:
+            level_price = float(resonance['resistance_price'][index])
+            return {**common, 'direction': 'down', 'title': f'{short} ATR共振压力 {format_price(level_price)}',
+                    'message': f"{short} 多级共振压力：{len(bear_names)} 档同向（{'/'.join(bear_names)}），最高触及 {format_price(level_price)} 且收盘未突破{note}"}
+        return None
+
+    def _channel_summary(self, frame) -> 'list[dict]':
+        '''卡片用摘要：三档通道当前有效防线与方向。'''
+        if frame is None or len(frame) < 60:
+            return []
+        data = compute_channels(frame, touch_atr=self.channel_params['touch'],
+                                resonance_count=self.channel_params['count'],
+                                levels=levels_from_params(self.channel_params))
+        levels = data.get('levels') or []
+        if not levels:
+            return []
+        index = int(data['length']) - 1
+        summary = []
+        for group in levels:
+            bullish = int(group['direction'][index]) == 1
+            price = float(group['lower'][index] if bullish else group['upper'][index])
+            if not math.isfinite(price):
+                continue
+            summary.append({'name': group['name'], 'direction': 'up' if bullish else 'down', 'price': price})
+        return summary
 
     def _early_watch(self, state: '_SymbolState', symbol: 'str', prediction, analysis_frame, forecast_frame, live_price: 'float', orderbook: 'dict | None' = None, latency: 'dict | None' = None) -> 'tuple[dict, dict | None]':
         '''提前预警：临近关键位 > 波动压缩 > 量价异常；同一轮只发一条。'''
@@ -840,6 +910,7 @@ class AitradeWorker(QThread):
                         model_health = self._apply_degradation(projections, symbol)
                         early_frame = projection_frame if projection_frame is not None else analysis_frames.get(self.timeframe)
                         proximity, early_alert = self._early_watch(state, symbol, prediction, analysis_frames.get(self.timeframe), early_frame, live_price, tick, latency)
+                        channel_alert = self._channel_alert(state, symbol, analysis_frames.get(self.timeframe), latency)
                         forecast_items = []
                         if closed5:
                             forecast_items = [(int(candle['ts']) * 1000 + AITRADE_TIMEFRAMES['5m'] * 1000, float(candle['close'])) for candle in closed5]
@@ -852,7 +923,7 @@ class AitradeWorker(QThread):
                             volatility_view = volatility_outlook(outlook_frame, outlook_timeframe)
                         else:
                             volatility_view = {'_meta': {'status': 'insufficient', 'note': 'K 线不足，暂不估计波动', 'samples': 0, 'condition': ''}}
-                        results[symbol] = {'frames': frames, 'prediction': prediction, 'last_price': live_price, 'projections': projections, 'volatility_outlook': volatility_view, 'proximity': proximity, 'model_health': model_health, 'tick': public_tick, 'stream': {'enabled': self.stream is not None, 'fresh': stream_fresh}, 'latency': latency, 'signal_bar_time': int(prediction.bar_time), 'last_bar_time': last_bar_time, 'received_at': now_ms(), 'volatility': {'window_minutes': window_minutes, 'threshold_pct': threshold_pct, 'adaptive': adaptive, 'sound': sound, 'current_move': current_move}}
+                        results[symbol] = {'frames': frames, 'prediction': prediction, 'last_price': live_price, 'projections': projections, 'volatility_outlook': volatility_view, 'proximity': proximity, 'model_health': model_health, 'tick': public_tick, 'stream': {'enabled': self.stream is not None, 'fresh': stream_fresh}, 'latency': latency, 'signal_bar_time': int(prediction.bar_time), 'last_bar_time': last_bar_time, 'received_at': now_ms(), 'volatility': {'window_minutes': window_minutes, 'threshold_pct': threshold_pct, 'adaptive': adaptive, 'sound': sound, 'current_move': current_move}, 'channel_summary': self._channel_summary(analysis_frames.get(self.timeframe))}
                         self._record_prediction(symbol, prediction, period_ms)
                         self._settle(symbol, closed_closes, period_ms)
                         self._record_forecast(state, symbol, projections, forecast_items)
@@ -866,6 +937,13 @@ class AitradeWorker(QThread):
                                     self.store.save_aitrade_event({'symbol': symbol, 'timeframe': self.timeframe, 'kind': 'volatility', 'direction': early_alert['direction'], 'price': early_alert['price'], 'change_pct': early_alert['change_pct'], 'window_minutes': early_alert['window_minutes'], 'message': early_alert['message'], 'bar_time': int(prediction.bar_time), 'created_at': now_ms()})
                                 except Exception as exc:
                                     self.error_occurred.emit(f'{symbol}: 提前预警记录写入失败 {exc}')
+                        if channel_alert is not None:
+                            alerts.append(channel_alert)
+                            if self.store is not None:
+                                try:
+                                    self.store.save_aitrade_event({'symbol': symbol, 'timeframe': self.timeframe, 'kind': 'channel', 'direction': channel_alert['direction'], 'price': channel_alert['price'], 'change_pct': 0.0, 'window_minutes': 0, 'message': channel_alert['message'], 'bar_time': int(prediction.bar_time), 'created_at': now_ms()})
+                                except Exception as exc:
+                                    self.error_occurred.emit(f'{symbol}: 通道预警记录写入失败 {exc}')
                         if alert is not None:
                             alerts.append(alert)
                             if self.store is not None:

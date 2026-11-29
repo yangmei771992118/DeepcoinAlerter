@@ -245,7 +245,7 @@ class AitradeHealthWidget(QWidget):
         except Exception:
             self.effect_table.setRowCount(0)
             return
-        category_labels = {'volatility': '大幅波动', 'proximity': '临近关键位', 'squeeze': '波动压缩', 'volume': '量价异常'}
+        category_labels = {'volatility': '大幅波动', 'proximity': '临近关键位', 'squeeze': '波动压缩', 'volume': '量价异常', 'channel': 'ATR通道共振'}
         direction_labels = {'up': '上涨', 'down': '下跌'}
         self.effect_table.setRowCount(len(rows))
         for row_index, item in enumerate(rows):

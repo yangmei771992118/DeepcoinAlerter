@@ -39,6 +39,21 @@ def _direction_uncertain(prob_up: 'float') -> 'bool':
     return 45.0 <= percent <= 55.0
 
 
+def _channel_summary_text(items) -> 'str':
+    '''把三档通道摘要拼成卡片一行，非法价格直接跳过。'''
+    parts = []
+    for item in items or []:
+        try:
+            price = float(item.get('price') or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        side = '支撑' if item.get('direction') == 'up' else '压力'
+        parts.append(f"{item.get('name', '')}{side} {format_price(price)}")
+    return ' ｜ '.join(parts)
+
+
 def _confidence_tooltip(prediction) -> 'str':
     if prediction.calibrated:
         text = f'规则分 {prediction.raw_confidence:.1f}% → 历史校准 {prediction.confidence:.1f}%'
@@ -166,6 +181,8 @@ def _alert_voice_text(item: 'dict') -> 'str':
         return f'{name}，接近{level}，注意{"上涨" if direction == "up" else "下跌"}方向'
     if category == 'squeeze':
         return f'{name}，波动压缩，注意即将选择上涨或下跌方向'
+    if category == 'channel':
+        return f'{name}，ATR通道多级共振，注意{"上涨" if direction == "up" else "下跌"}方向'
     change = abs(float(item.get('change_pct') or 0.0)) * 100.0
     verb = '上涨' if direction == 'up' else '下跌'
     try:
@@ -479,6 +496,11 @@ class AitradeWidget(QWidget):
         self.hide_check.setToolTip('临时隐藏全部划线，不影响保存（快捷键 Ctrl+H）')
         self.hide_check.toggled.connect(self._toggle_drawings_visible)
         draw_bar.addWidget(self.hide_check)
+        self.channel_check = QCheckBox('ATR通道')
+        self.channel_check.setChecked(True)
+        self.channel_check.setToolTip('显示激进/保守/大级别三档 ATR 通道，触碰防线且多级共振时在图上标注')
+        self.channel_check.toggled.connect(self.chart.set_channels_enabled)
+        draw_bar.addWidget(self.channel_check)
         draw_hint = QLabel('左键绘制，按住线条或端点可拖动，右键点击线条可删除')
         draw_hint.setObjectName('muted')
         draw_bar.addWidget(draw_hint)
@@ -673,7 +695,7 @@ class AitradeWidget(QWidget):
         self.vol_label.setText(f"预警：{info.get('message', '')}{'（免打扰，仅记录）' if info.get('quiet') else ''}")
         for item in reversed(items):
             category = item.get('category')
-            prefix = {'proximity': '【临近】', 'squeeze': '【压缩】', 'volume': '【量价·观察】'}.get(category, '【波动】')
+            prefix = {'proximity': '【临近】', 'squeeze': '【压缩】', 'volume': '【量价·观察】', 'channel': '【通道】'}.get(category, '【波动】')
             if item.get('quiet'):
                 prefix = prefix.replace('】', '·免打扰】')
             elif not item.get('actionable', True) and category != 'volume':
@@ -929,6 +951,10 @@ class AitradeWidget(QWidget):
         for symbol, row in self._rows.items():
             self._apply_row_state(symbol, row)
 
+    def set_channel_params(self, values: 'dict') -> 'None':
+        '''同步 ATR 通道参数到图表，变化后立即重绘。'''
+        self.chart.set_channel_params(values)
+
     @staticmethod
     def _category_advice(item: 'dict') -> 'str':
         category = item.get('category')
@@ -1172,8 +1198,11 @@ class AitradeWidget(QWidget):
             f'正式位：支撑 {format_price(prediction.support)} ｜ 阻力 {format_price(prediction.resistance)}',
             f"预估位：支撑 {estimated_support_text}（{status_labels[estimated_support_state]}）｜ 阻力 {estimated_resistance_text}（{status_labels[estimated_resistance_state]}）",
             f'预期波动区间（±1.5 ATR）：{format_price(prediction.target_low)} ~ {format_price(prediction.target_high)}',
-            forecast_text,
         ]
+        channel_text = _channel_summary_text(payload.get('channel_summary'))
+        if channel_text:
+            watch_lines.append('ATR通道：' + channel_text)
+        watch_lines.append(forecast_text)
         touch = proximity.get('touch') or {}
         if touch.get('status') == 'ok':
             up_dist = float(proximity.get('up_distance') or 0.0)
