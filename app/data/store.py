@@ -63,6 +63,18 @@ CREATE INDEX IF NOT EXISTS idx_forecast_samples_pending
     ON forecast_samples (symbol, actual);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_forecast_samples_anchor
     ON forecast_samples (symbol, horizon_minutes, created_at);
+
+CREATE TABLE IF NOT EXISTS chart_drawings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chart_drawings_scope
+    ON chart_drawings (symbol, timeframe, id);
 '''
 
 
@@ -523,6 +535,50 @@ class SQLiteStore:
         with self._connection() as connection:
             cursor = connection.execute('DELETE FROM forecast_samples WHERE id=? AND actual IS NULL', (int(sample_id),))
         return cursor.rowcount > 0
+
+    def save_chart_drawing(self, symbol: 'str', timeframe: 'str', kind: 'str', payload: 'dict[str, Any]') -> 'int':
+        '''保存图表划线；坐标使用图表数据坐标，按品种与周期隔离。'''
+        with self._connection() as connection:
+            cursor = connection.execute(
+                'INSERT INTO chart_drawings (symbol, timeframe, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)',
+                (str(symbol), str(timeframe), str(kind), json.dumps(payload, ensure_ascii=False), now_ms()),
+            )
+            return int(cursor.lastrowid)
+
+    def chart_drawings(self, symbol: 'str', timeframe: 'str') -> 'list[dict[str, Any]]':
+        with self._connection() as connection:
+            rows = connection.execute(
+                'SELECT id, kind, payload, created_at FROM chart_drawings WHERE symbol=? AND timeframe=? ORDER BY id ASC',
+                (str(symbol), str(timeframe)),
+            ).fetchall()
+        result: 'list[dict[str, Any]]' = []
+        for row in rows:
+            try:
+                payload = json.loads(row['payload'])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            result.append({'id': int(row['id']), 'kind': str(row['kind']), 'payload': payload, 'created_at': int(row['created_at'])})
+        return result
+
+    def update_chart_drawing(self, drawing_id: 'int', payload: 'dict[str, Any]') -> 'bool':
+        with self._connection() as connection:
+            cursor = connection.execute(
+                'UPDATE chart_drawings SET payload=? WHERE id=?',
+                (json.dumps(payload, ensure_ascii=False), int(drawing_id)),
+            )
+        return cursor.rowcount > 0
+
+    def delete_chart_drawing(self, drawing_id: 'int') -> 'bool':
+        with self._connection() as connection:
+            cursor = connection.execute('DELETE FROM chart_drawings WHERE id=?', (int(drawing_id),))
+        return cursor.rowcount > 0
+
+    def clear_chart_drawings(self, symbol: 'str', timeframe: 'str') -> 'int':
+        with self._connection() as connection:
+            cursor = connection.execute('DELETE FROM chart_drawings WHERE symbol=? AND timeframe=?', (str(symbol), str(timeframe)))
+        return int(cursor.rowcount)
 
     def _alert_category(self, message: 'str') -> 'str':
         text = str(message or '')

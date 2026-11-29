@@ -1,11 +1,12 @@
 import math
 from datetime import UTC, datetime
+import math
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPicture
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QGraphicsRectItem, QWidget
 from pyqtgraph import GraphicsObject
 from app.analysis.indicators import atr, ema
 from app.core.formatting import format_price
@@ -23,6 +24,20 @@ _LABEL_BORDER = QColor(71, 85, 105)
 _CARD_BG = QColor(15, 23, 42, 232)
 _CARD_BORDER = QColor(51, 65, 85)
 _ACCENT = '#3b82f6'
+_DRAW_COLOR = '#eab308'
+_DRAW_MODES = ('trend', 'horizontal', 'rect')
+
+
+def _segment_distance(point: 'QPointF', start: 'QPointF', end: 'QPointF') -> 'float':
+    '''点到线段的最短距离，用于判断是否点击到趋势线。'''
+    dx = end.x() - start.x()
+    dy = end.y() - start.y()
+    length_sq = dx * dx + dy * dy
+    if length_sq <= 1e-9:
+        return math.hypot(point.x() - start.x(), point.y() - start.y())
+    t = ((point.x() - start.x()) * dx + (point.y() - start.y()) * dy) / length_sq
+    t = max(0.0, min(1.0, t))
+    return math.hypot(point.x() - (start.x() + t * dx), point.y() - (start.y() + t * dy))
 
 
 class TimeAxis(pg.AxisItem):
@@ -188,6 +203,10 @@ class ChartOverlay(QWidget):
 
 
 class MarketChart(pg.GraphicsLayoutWidget):
+    drawing_created = Signal(str, dict)
+    drawing_updated = Signal(int, dict)
+    drawing_removed = Signal(int)
+
     def __init__(self, parent=None) -> 'None':
         super().__init__(parent)
         self.setBackground('#0b1220')
@@ -235,6 +254,21 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self._overlay.show()
         self._overlay.raise_()
         self.scene().sigMouseMoved.connect(self._on_hover)
+        self._draw_mode: 'str | None' = None
+        self._drawings: 'list[dict]' = []
+        self._drawing_items: 'list' = []
+        self._rect_items: 'list[QGraphicsRectItem]' = []
+        self._drag_start: 'tuple[float, float] | None' = None
+        self._drag_kind: 'str | None' = None
+        self._drag_preview = None
+        self._snap_enabled = True
+        self._draw_visible = True
+        self._edit_drawing: 'dict | None' = None
+        self._edit_part: 'str | None' = None
+        self._edit_origin: 'tuple[float, float] | None' = None
+        self._edit_payload: 'dict | None' = None
+        self.scene().installEventFilter(self)
+        self.price_plot.vb.sigRangeChanged.connect(self._sync_rect_items)
 
     @property
     def hover_state(self) -> 'dict | None':
@@ -243,9 +277,16 @@ class MarketChart(pg.GraphicsLayoutWidget):
     def update_market(self, frame: 'pd.DataFrame', timeframe_seconds: 'int', alerts: 'list[Alert] | None'=None, projections: 'dict | None'=None, last_price: 'float | None'=None, levels: 'dict | None'=None) -> 'None':
         was_hovering = self._hover_state is not None
         hover_time = self._hover_state.get('time') if was_hovering else None
+        self._clear_drawing_items()
         self.price_plot.clear()
         self.volume_plot.clear()
         self._alert_items.clear()
+        self._drag_preview = None
+        self._drag_start = None
+        self._edit_drawing = None
+        self._edit_part = None
+        self._edit_origin = None
+        self._edit_payload = None
         self._hover_frame = None
         self._hover_times = None
         self.seconds_per_bar = max(1, int(timeframe_seconds))
@@ -298,8 +339,312 @@ class MarketChart(pg.GraphicsLayoutWidget):
             self._restore_hover(hover_time)
         else:
             self._hide_hover()
+        self._render_drawings()
         self._overlay.raise_()
         self._overlay.update()
+
+    # ---------- 划线工具 ----------
+    def set_draw_mode(self, mode: 'str | None') -> 'None':
+        self._draw_mode = mode if mode in _DRAW_MODES else None
+        self.setCursor(Qt.CursorShape.CrossCursor if self._draw_mode else Qt.CursorShape.ArrowCursor)
+
+    def set_drawings(self, items: 'list[dict] | None') -> 'None':
+        self._drawings = [dict(item) for item in (items or []) if isinstance(item, dict)]
+        self._clear_drawing_items()
+        self._render_drawings()
+
+    def set_snap_enabled(self, enabled: 'bool') -> 'None':
+        self._snap_enabled = bool(enabled)
+
+    def set_drawings_visible(self, visible: 'bool') -> 'None':
+        self._draw_visible = bool(visible)
+        for item in self._drawing_items:
+            item.setVisible(self._draw_visible)
+
+    def _snap_point(self, x: 'float', y: 'float') -> 'tuple[float, float]':
+        '''吸附到最近一根 K 线的时间，以及该 K 线的开高低收中最接近的价格。'''
+        if not self._snap_enabled or self._hover_frame is None or self._hover_times is None:
+            return (x, y)
+        times = self._hover_times
+        if len(times) == 0:
+            return (x, y)
+        index = int(np.searchsorted(times, x))
+        candidates = [position for position in (index - 1, index) if 0 <= position < len(times)]
+        if not candidates:
+            return (x, y)
+        best = min(candidates, key=lambda position: abs(float(times[position]) - x))
+        row = self._hover_frame.iloc[best]
+        prices = [float(row['open']), float(row['high']), float(row['low']), float(row['close'])]
+        return (float(times[best]), min(prices, key=lambda price: abs(price - y)))
+
+    def _edit_target(self, scene_pos: 'QPointF') -> 'tuple[dict, str] | None':
+        '''判断鼠标是否落在已有划线上：返回 (划线, 部位)，部位为 p1/p2/body。'''
+        if not self._draw_visible:
+            return None
+        view_box = self.price_plot.vb
+        for drawing in reversed(self._drawings):
+            drawing_id = drawing.get('id')
+            payload = drawing.get('payload')
+            if drawing_id is None or not isinstance(payload, dict):
+                continue
+            kind = drawing.get('kind')
+            try:
+                if kind == 'horizontal':
+                    price = float(payload.get('price') or 0.0)
+                    if price <= 0:
+                        continue
+                    if abs(scene_pos.y() - view_box.mapViewToScene(QPointF(0.0, price)).y()) <= 6:
+                        return (drawing, 'body')
+                elif kind in ('trend', 'rect'):
+                    first = view_box.mapViewToScene(QPointF(float(payload.get('t1')), float(payload.get('p1'))))
+                    second = view_box.mapViewToScene(QPointF(float(payload.get('t2')), float(payload.get('p2'))))
+                    for part, anchor in (('p1', first), ('p2', second)):
+                        if math.hypot(scene_pos.x() - anchor.x(), scene_pos.y() - anchor.y()) <= 8:
+                            return (drawing, part)
+                    if kind == 'trend':
+                        if _segment_distance(scene_pos, first, second) <= 6:
+                            return (drawing, 'body')
+                    elif QRectF(first, second).normalized().adjusted(-4.0, -4.0, 4.0, 4.0).contains(scene_pos):
+                        return (drawing, 'body')
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _apply_edit(self, point: 'tuple[float, float]') -> 'None':
+        if self._edit_drawing is None or self._edit_payload is None or self._edit_origin is None:
+            return
+        x, y = self._snap_point(point[0], point[1])
+        payload = dict(self._edit_payload)
+        kind = str(self._edit_drawing.get('kind') or '')
+        try:
+            if self._edit_part == 'p1':
+                payload['t1'] = float(x)
+                payload['p1'] = float(y)
+            elif self._edit_part == 'p2':
+                payload['t2'] = float(x)
+                payload['p2'] = float(y)
+            else:
+                offset_x = float(x) - self._edit_origin[0]
+                offset_y = float(y) - self._edit_origin[1]
+                if kind == 'horizontal':
+                    payload['price'] = float(self._edit_payload.get('price') or 0.0) + offset_y
+                else:
+                    payload['t1'] = float(self._edit_payload.get('t1') or 0.0) + offset_x
+                    payload['p1'] = float(self._edit_payload.get('p1') or 0.0) + offset_y
+                    payload['t2'] = float(self._edit_payload.get('t2') or 0.0) + offset_x
+                    payload['p2'] = float(self._edit_payload.get('p2') or 0.0) + offset_y
+        except (TypeError, ValueError):
+            return
+        self._edit_drawing['payload'] = payload
+        self._render_drawings()
+
+    def _clear_drawing_items(self) -> 'None':
+        for item in self._drawing_items:
+            try:
+                if isinstance(item, QGraphicsRectItem):
+                    self.price_plot.vb.removeItem(item)
+                else:
+                    self.price_plot.removeItem(item)
+            except Exception:
+                pass
+        self._drawing_items = []
+        self._rect_items = []
+
+    def _render_drawings(self) -> 'None':
+        self._clear_drawing_items()
+        if not self._drawings or self._hover_frame is None:
+            return
+        for drawing in self._drawings:
+            self._render_drawing(drawing)
+        if not self._draw_visible:
+            for item in self._drawing_items:
+                item.setVisible(False)
+
+    def _render_drawing(self, drawing: 'dict') -> 'None':
+        kind = str(drawing.get('kind') or '')
+        payload = drawing.get('payload')
+        if not isinstance(payload, dict):
+            return
+        try:
+            if kind == 'horizontal':
+                price = float(payload.get('price') or 0.0)
+                if price <= 0:
+                    return
+                line = pg.InfiniteLine(pos=price, angle=0, movable=False, pen=pg.mkPen(_DRAW_COLOR, width=1.2, style=Qt.PenStyle.DashDotLine))
+                line.setZValue(6)
+                line.setToolTip('划线：水平线（右键可删除）')
+                self.price_plot.addItem(line, ignoreBounds=True)
+                self._drawing_items.append(line)
+                return
+            raw = [payload.get('t1'), payload.get('p1'), payload.get('t2'), payload.get('p2')]
+            if any(value is None for value in raw):
+                return
+            t1, p1, t2, p2 = (float(value) for value in raw)
+            if kind == 'trend':
+                curve = pg.PlotDataItem([t1, t2], [p1, p2], pen=pg.mkPen(_DRAW_COLOR, width=1.4))
+                curve.setZValue(6)
+                curve.setToolTip('划线：趋势线（右键可删除）')
+                self.price_plot.addItem(curve, ignoreBounds=True)
+                self._drawing_items.append(curve)
+                return
+            if kind == 'rect':
+                rect = QGraphicsRectItem(QRectF(QPointF(min(t1, t2), min(p1, p2)), QPointF(max(t1, t2), max(p1, p2))))
+                rect.setPen(QPen(QColor(_DRAW_COLOR), 1.2, Qt.PenStyle.DashLine))
+                fill = QColor(_DRAW_COLOR)
+                fill.setAlpha(28)
+                rect.setBrush(fill)
+                rect.setZValue(4)
+                rect.setToolTip('划线：矩形区间（右键可删除）')
+                self.price_plot.vb.addItem(rect, ignoreBounds=True)
+                rect.setTransform(self.price_plot.vb.childTransform())
+                self._drawing_items.append(rect)
+                self._rect_items.append(rect)
+        except (TypeError, ValueError):
+            return
+
+    def _sync_rect_items(self, *_args) -> 'None':
+        if not self._rect_items:
+            return
+        transform = self.price_plot.vb.childTransform()
+        for rect in self._rect_items:
+            rect.setTransform(transform)
+
+    def _view_point(self, scene_pos: 'QPointF') -> 'tuple[float, float] | None':
+        view_box = self.price_plot.vb
+        if not view_box.sceneBoundingRect().contains(scene_pos):
+            return None
+        point = view_box.mapSceneToView(scene_pos)
+        return (float(point.x()), float(point.y()))
+
+    def _drag_distance(self, start: 'tuple[float, float]', end: 'tuple[float, float]') -> 'float':
+        view_box = self.price_plot.vb
+        first = view_box.mapViewToScene(QPointF(start[0], start[1]))
+        second = view_box.mapViewToScene(QPointF(end[0], end[1]))
+        return math.hypot(second.x() - first.x(), second.y() - first.y())
+
+    def _update_preview(self, point: 'tuple[float, float]') -> 'None':
+        if self._drag_start is None:
+            return
+        x1, y1 = self._drag_start
+        x2, y2 = point
+        if self._drag_kind == 'rect':
+            xs = [x1, x2, x2, x1, x1]
+            ys = [y1, y1, y2, y2, y1]
+        else:
+            xs = [x1, x2]
+            ys = [y1, y2]
+        if self._drag_preview is None:
+            self._drag_preview = pg.PlotDataItem(pen=pg.mkPen(_DRAW_COLOR, width=1.2, style=Qt.PenStyle.DashLine))
+            self._drag_preview.setZValue(7)
+            self.price_plot.addItem(self._drag_preview, ignoreBounds=True)
+        self._drag_preview.setData(xs, ys)
+
+    def _clear_preview(self) -> 'None':
+        if self._drag_preview is not None:
+            try:
+                self.price_plot.removeItem(self._drag_preview)
+            except Exception:
+                pass
+            self._drag_preview = None
+
+    def _hit_test(self, scene_pos: 'QPointF') -> 'int | None':
+        view_box = self.price_plot.vb
+        for drawing in reversed(self._drawings):
+            drawing_id = drawing.get('id')
+            if drawing_id is None:
+                continue
+            kind = str(drawing.get('kind') or '')
+            payload = drawing.get('payload')
+            if not isinstance(payload, dict):
+                continue
+            try:
+                if kind == 'horizontal':
+                    price = float(payload.get('price') or 0.0)
+                    if price <= 0:
+                        continue
+                    if abs(scene_pos.y() - view_box.mapViewToScene(QPointF(0.0, price)).y()) <= 6:
+                        return int(drawing_id)
+                elif kind in ('trend', 'rect'):
+                    first = view_box.mapViewToScene(QPointF(float(payload.get('t1')), float(payload.get('p1'))))
+                    second = view_box.mapViewToScene(QPointF(float(payload.get('t2')), float(payload.get('p2'))))
+                    if kind == 'trend':
+                        if _segment_distance(scene_pos, first, second) <= 6:
+                            return int(drawing_id)
+                    elif QRectF(first, second).normalized().adjusted(-4.0, -4.0, 4.0, 4.0).contains(scene_pos):
+                        return int(drawing_id)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def eventFilter(self, watched, event) -> 'bool':
+        if watched is not self.scene():
+            return super().eventFilter(watched, event)
+        event_type = event.type()
+        if event_type == QEvent.Type.GraphicsSceneMousePress:
+            if event.button() == Qt.MouseButton.RightButton:
+                drawing_id = self._hit_test(event.scenePos())
+                if drawing_id is not None:
+                    self.drawing_removed.emit(int(drawing_id))
+                    return True
+                return super().eventFilter(watched, event)
+            if event.button() != Qt.MouseButton.LeftButton:
+                return super().eventFilter(watched, event)
+            point = self._view_point(event.scenePos())
+            if point is None:
+                return False
+            if self._draw_mode is None:
+                target = self._edit_target(event.scenePos())
+                if target is None:
+                    return super().eventFilter(watched, event)
+                drawing, part = target
+                self._edit_drawing = drawing
+                self._edit_part = part
+                self._edit_origin = point
+                self._edit_payload = dict(drawing.get('payload') or {})
+                return True
+            if self._draw_mode == 'horizontal':
+                snapped = self._snap_point(point[0], point[1])
+                self.drawing_created.emit('horizontal', {'price': float(snapped[1])})
+                return True
+            self._drag_start = self._snap_point(point[0], point[1])
+            self._drag_kind = self._draw_mode
+            self._update_preview(self._drag_start)
+            return True
+        if event_type == QEvent.Type.GraphicsSceneMouseMove and self._edit_drawing is not None:
+            point = self._view_point(event.scenePos())
+            if point is not None:
+                self._apply_edit(point)
+            return True
+        if event_type == QEvent.Type.GraphicsSceneMouseMove and self._drag_start is not None:
+            point = self._view_point(event.scenePos())
+            if point is not None:
+                self._update_preview(self._snap_point(point[0], point[1]))
+            return True
+        if event_type == QEvent.Type.GraphicsSceneMouseRelease and self._edit_drawing is not None:
+            drawing = self._edit_drawing
+            drawing_id = drawing.get('id')
+            payload = dict(drawing.get('payload') or {})
+            self._edit_drawing = None
+            self._edit_part = None
+            self._edit_origin = None
+            self._edit_payload = None
+            if drawing_id is not None:
+                self.drawing_updated.emit(int(drawing_id), payload)
+            return True
+        if event_type == QEvent.Type.GraphicsSceneMouseRelease and self._drag_start is not None:
+            start = self._drag_start
+            kind = self._drag_kind
+            self._drag_start = None
+            self._drag_kind = None
+            self._clear_preview()
+            point = self._view_point(event.scenePos())
+            if point is not None:
+                point = self._snap_point(point[0], point[1])
+            if point is not None and self._drag_distance(start, point) >= 8:
+                payload = {'t1': float(start[0]), 'p1': float(start[1]), 't2': float(point[0]), 'p2': float(point[1])}
+                self.drawing_created.emit('rect' if kind == 'rect' else 'trend', payload)
+            return True
+        return super().eventFilter(watched, event)
 
     def _draw_key_levels(self, visible: 'pd.DataFrame', levels: 'dict | None') -> 'None':
         if not levels or visible.empty:

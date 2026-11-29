@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from html import escape as _escape_html
 from PySide6.QtCore import QTime, QTimer, Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QTimeEdit, QVBoxLayout, QWidget)
 from app.core.formatting import format_price, price_decimals, round_percent
 from app.core.models import Direction, now_ms
@@ -268,8 +268,11 @@ class AitradeWidget(QWidget):
     stop_requested = Signal()
     configs_changed = Signal(dict)
 
-    def __init__(self, token: 'str' = '', symbols: 'str' = _DEFAULT_SYMBOLS_TEXT, poll_seconds: 'float' = 5.0, timeframe: 'str' = '15m', sound_enabled: 'bool' = True, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, symbol_configs: 'dict | None' = None, quiet_enabled: 'bool' = False, quiet_start: 'str' = '23:00', quiet_end: 'str' = '07:00', min_confidence: 'float' = 55.0, voice_enabled: 'bool' = True, ws_enabled: 'bool' = True, parent=None) -> 'None':
+    def __init__(self, token: 'str' = '', symbols: 'str' = _DEFAULT_SYMBOLS_TEXT, poll_seconds: 'float' = 5.0, timeframe: 'str' = '15m', sound_enabled: 'bool' = True, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, symbol_configs: 'dict | None' = None, quiet_enabled: 'bool' = False, quiet_start: 'str' = '23:00', quiet_end: 'str' = '07:00', min_confidence: 'float' = 55.0, voice_enabled: 'bool' = True, ws_enabled: 'bool' = True, store=None, parent=None) -> 'None':
         super().__init__(parent)
+        self.store = store
+        self._drawing_key: 'tuple[str, str] | None' = None
+        self._draw_buttons = {}
         self._last_direction = {}
         self._snapshot = {}
         self._rows = {}
@@ -285,6 +288,8 @@ class AitradeWidget(QWidget):
         self._freshness_timer.timeout.connect(self._refresh_freshness)
         self._freshness_timer.start()
         self._build_ui(token, symbols, poll_seconds, timeframe, sound_enabled, move_threshold_pct, move_window_minutes, cooldown_seconds, quiet_enabled, quiet_start, quiet_end, min_confidence, voice_enabled, ws_enabled)
+        self._draw_shortcut = QShortcut(QKeySequence('Ctrl+H'), self)
+        self._draw_shortcut.activated.connect(self._shortcut_toggle_drawings)
 
     def _build_ui(self, token: 'str', symbols: 'str', poll_seconds: 'float', timeframe: 'str', sound_enabled: 'bool', move_threshold_pct: 'float', move_window_minutes: 'float', cooldown_seconds: 'float', quiet_enabled: 'bool', quiet_start: 'str', quiet_end: 'str', min_confidence: 'float', voice_enabled: 'bool', ws_enabled: 'bool') -> 'None':
         root = QVBoxLayout(self)
@@ -438,6 +443,43 @@ class AitradeWidget(QWidget):
         self.table.cellDoubleClicked.connect(self._configure_symbol)
         left_layout.addWidget(self.table)
         self.chart = MarketChart()
+        self.chart.drawing_created.connect(self._drawing_created)
+        self.chart.drawing_updated.connect(self._drawing_updated)
+        self.chart.drawing_removed.connect(self._drawing_removed)
+        draw_bar = QHBoxLayout()
+        draw_bar.setContentsMargins(0, 0, 0, 0)
+        draw_title = QLabel('划线')
+        draw_title.setObjectName('muted')
+        draw_bar.addWidget(draw_title)
+        for mode, text, tip in (
+            ('trend', '趋势线', '按住左键拖动，画出两点连线'),
+            ('horizontal', '水平线', '在图表上单击，放置一条水平线'),
+            ('rect', '矩形', '按住左键拖动，框出区间'),
+        ):
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda checked, current=mode: self._toggle_draw_mode(current, checked))
+            self._draw_buttons[mode] = button
+            draw_bar.addWidget(button)
+        clear_button = QPushButton('清除本图')
+        clear_button.setToolTip('删除当前品种与周期的全部划线')
+        clear_button.clicked.connect(self._clear_drawings)
+        draw_bar.addWidget(clear_button)
+        self.snap_check = QCheckBox('吸附K线')
+        self.snap_check.setChecked(True)
+        self.snap_check.setToolTip('画线和拖动时自动吸附到最近 K 线的时间与开高低收')
+        self.snap_check.toggled.connect(self.chart.set_snap_enabled)
+        draw_bar.addWidget(self.snap_check)
+        self.hide_check = QCheckBox('隐藏划线')
+        self.hide_check.setToolTip('临时隐藏全部划线，不影响保存（快捷键 Ctrl+H）')
+        self.hide_check.toggled.connect(self._toggle_drawings_visible)
+        draw_bar.addWidget(self.hide_check)
+        draw_hint = QLabel('左键绘制，按住线条或端点可拖动，右键点击线条可删除')
+        draw_hint.setObjectName('muted')
+        draw_bar.addWidget(draw_hint)
+        draw_bar.addStretch()
+        left_layout.addLayout(draw_bar)
         left_layout.addWidget(self.chart)
         splitter.addWidget(left)
         right = QWidget()
@@ -964,6 +1006,60 @@ class AitradeWidget(QWidget):
         urgent = symbol in self._last_alerts or bool(proximity.get('near_up') or proximity.get('near_down') or (proximity.get('squeeze') or {}).get('squeezed')) or (move and threshold > 0 and abs(float(move.get('pct') or 0.0) * 100.0) >= threshold * 0.8)
         self.alert_advice_label.setStyleSheet('color: #fbbf24;' if urgent else 'color: #cbd5e1;')
 
+    def _drawing_scope(self) -> 'tuple[str, str] | None':
+        payload = self._snapshot.get(self._current) or {}
+        prediction = payload.get('prediction')
+        if prediction is None:
+            return None
+        return (str(prediction.symbol), str(prediction.timeframe))
+
+    def _toggle_draw_mode(self, mode: 'str', checked: 'bool') -> 'None':
+        for key, button in self._draw_buttons.items():
+            if key != mode:
+                button.setChecked(False)
+        if checked and self.hide_check.isChecked():
+            self.hide_check.setChecked(False)
+        self.chart.set_draw_mode(mode if checked else None)
+
+    def _toggle_drawings_visible(self, checked: 'bool') -> 'None':
+        self.chart.set_drawings_visible(not checked)
+
+    def _shortcut_toggle_drawings(self) -> 'None':
+        self.hide_check.setChecked(not self.hide_check.isChecked())
+
+    def _drawing_updated(self, drawing_id: 'int', payload: 'dict') -> 'None':
+        if self.store is None or not drawing_id:
+            return
+        self.store.update_chart_drawing(int(drawing_id), payload)
+        self._reload_drawings()
+
+    def _drawing_created(self, kind: 'str', payload: 'dict') -> 'None':
+        scope = self._drawing_scope()
+        if self.store is None or scope is None:
+            return
+        self.store.save_chart_drawing(scope[0], scope[1], kind, payload)
+        self._reload_drawings()
+
+    def _drawing_removed(self, drawing_id: 'int') -> 'None':
+        if self.store is None or not drawing_id:
+            return
+        self.store.delete_chart_drawing(int(drawing_id))
+        self._reload_drawings()
+
+    def _reload_drawings(self) -> 'None':
+        scope = self._drawing_scope()
+        if self.store is None or scope is None:
+            self.chart.set_drawings([])
+            return
+        self.chart.set_drawings(self.store.chart_drawings(scope[0], scope[1]))
+
+    def _clear_drawings(self) -> 'None':
+        scope = self._drawing_scope()
+        if self.store is None or scope is None:
+            return
+        self.store.clear_chart_drawings(scope[0], scope[1])
+        self.chart.set_drawings([])
+
     def _render(self, symbol: 'str') -> 'None':
         payload = self._snapshot.get(symbol)
         if not payload:
@@ -997,6 +1093,10 @@ class AitradeWidget(QWidget):
                     'estimated_resistance_status': estimated_resistance_state,
                 },
             )
+        drawing_scope = (str(prediction.symbol), str(prediction.timeframe))
+        if drawing_scope != self._drawing_key:
+            self._drawing_key = drawing_scope
+            self._reload_drawings()
         price_color = self._price_colors.get(symbol, '#f8fafc')
         if payload.get('stale') or self._stale:
             price_color = '#94a3b8'
