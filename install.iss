@@ -1,5 +1,5 @@
 #define MyAppName "爱交易行情预判"
-#define MyAppVersion "0.12.9"
+#define MyAppVersion "0.12.10"
 #define MyAppPublisher "Local Analytics"
 #define MyAppExeName "DeepcoinAlerter.exe"
 #define MyAitradeExeName "爱交易.exe"

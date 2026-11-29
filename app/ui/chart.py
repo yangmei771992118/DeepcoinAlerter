@@ -29,6 +29,8 @@ _CARD_BORDER = QColor(51, 65, 85)
 _ACCENT = '#3b82f6'
 _DRAW_COLOR = '#eab308'
 _DRAW_MODES = ('trend', 'horizontal', 'rect')
+# 对应脚本 fill1/fill2/fill3 的默认值：激进填充开，保守与大级别默认关
+_CHANNEL_FILL_LEVELS = ('激进',)
 
 
 def _segment_distance(point: 'QPointF', start: 'QPointF', end: 'QPointF') -> 'float':
@@ -410,8 +412,39 @@ class MarketChart(pg.GraphicsLayoutWidget):
         item.setZValue(7)
         self.price_plot.addItem(item, ignoreBounds=True)
 
+    def _draw_channel_fill(self, times: 'np.ndarray', mid: 'np.ndarray', band: 'np.ndarray',
+                           mask: 'np.ndarray', color: 'str') -> 'None':
+        '''在净中值与通道线之间画半透明趋势带，只填充方向有效的连续段。'''
+        valid = np.asarray(mask, dtype=bool) & np.isfinite(mid) & np.isfinite(band)
+        size = len(valid)
+        if size < 2 or not valid.any():
+            return
+        brush_color = QColor(color)
+        brush_color.setAlphaF(0.10)
+        brush = pg.mkBrush(brush_color)
+        index = 0
+        while index < size:
+            if not valid[index]:
+                index += 1
+                continue
+            start = index
+            while index + 1 < size and valid[index + 1]:
+                index += 1
+            end = index
+            index += 1
+            if end == start:
+                continue
+            x = times[start:end + 1]
+            top = pg.PlotDataItem(x, mid[start:end + 1], pen=pg.mkPen(None))
+            bottom = pg.PlotDataItem(x, band[start:end + 1], pen=pg.mkPen(None))
+            fill = pg.FillBetweenItem(top, bottom, brush=brush)
+            fill.setZValue(0.5)
+            self.price_plot.addItem(top, ignoreBounds=True)
+            self.price_plot.addItem(bottom, ignoreBounds=True)
+            self.price_plot.addItem(fill, ignoreBounds=True)
+
     def _draw_atr_channels(self, frame: 'pd.DataFrame', visible: 'pd.DataFrame') -> 'None':
-        '''绘制三档 ATR 通道、翻转标记与多级共振提示。'''
+        '''绘制三档 ATR 通道、趋势填充、翻转标记与多级共振提示。'''
         data = compute_channels(frame, touch_atr=self._channel_params['touch'],
                                 resonance_count=self._channel_params['count'],
                                 levels=levels_from_params(self._channel_params))
@@ -422,10 +455,20 @@ class MarketChart(pg.GraphicsLayoutWidget):
             return
         offset = max(0, len(frame) - visible_count)
         closes = pd.to_numeric(frame['close'], errors='coerce').to_numpy(dtype=float)
+        window = slice(offset, offset + visible_count)
+        closes_visible = closes[window]
+        opens_visible = pd.to_numeric(frame['open'], errors='coerce').to_numpy(dtype=float)[window]
+        highs_visible = pd.to_numeric(frame['high'], errors='coerce').to_numpy(dtype=float)[window]
+        lows_visible = pd.to_numeric(frame['low'], errors='coerce').to_numpy(dtype=float)[window]
+        midpoint = (opens_visible + highs_visible + lows_visible + closes_visible) / 4.0
         for group in groups:
             name = group['name']
-            up = group['up_line'][offset:offset + visible_count]
-            dn = group['dn_line'][offset:offset + visible_count]
+            if name in _CHANNEL_FILL_LEVELS:
+                direction = group['direction'][window]
+                self._draw_channel_fill(times, midpoint, group['lower'][window], direction == 1, '#00B883')
+                self._draw_channel_fill(times, midpoint, group['upper'][window], direction == -1, '#E84A54')
+            up = group['up_line'][window]
+            dn = group['dn_line'][window]
             if np.isfinite(up).any():
                 line = self.price_plot.plot(times, up, pen=pg.mkPen('#00B883', width=2), name=f'{name}支撑')
                 line.setZValue(1.5)

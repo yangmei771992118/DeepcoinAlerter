@@ -5,6 +5,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import numpy as np
 import pandas as pd
+import pyqtgraph as pg
 from PySide6.QtWidgets import QApplication
 
 from app.ui.chart import MarketChart
@@ -56,6 +57,17 @@ class ChartChannelsTest(unittest.TestCase):
         self.chart.update_market(_frame(120), 300)
         names = self.channel_names()
         self.assertFalse(any('大级别' in name for name in names))
+
+    def test_aggressive_trend_fill_band_drawn_and_removed(self):
+        self.chart.update_market(_frame(), 300)
+        fills = [item for item in self.chart.price_plot.items if isinstance(item, pg.FillBetweenItem)]
+        self.assertTrue(fills)
+        colors = [fill.brush().color() for fill in fills]
+        self.assertTrue(all(0.05 <= color.alphaF() <= 0.15 for color in colors))
+        self.assertTrue(any(color.green() == 184 and color.red() == 0 for color in colors))
+        self.chart.set_channels_enabled(False)
+        remaining = [item for item in self.chart.price_plot.items if isinstance(item, pg.FillBetweenItem)]
+        self.assertEqual(remaining, [])
 
 
 if __name__ == '__main__':
