@@ -192,15 +192,23 @@ CHANNEL_PARAM_DEFAULTS = {
     'n2': 120, 'm2': 12.0,
     'n3': 240, 'm3': 24.0,
     'touch': 0.2, 'count': 2,
+    'fill1': True, 'fill2': False, 'fill3': False,
 }
 
 
 def normalize_params(values: 'dict | None' = None) -> 'dict':
-    '''把设置项归一化为可用的通道参数：周期取正整数，倍数与容差取正数，共振档数取 2–3。'''
+    '''把设置项归一化为可用的通道参数：周期取正整数，倍数与容差取正数，共振档数取 2–3，填充开关取布尔。'''
     merged = dict(CHANNEL_PARAM_DEFAULTS)
     for key, fallback in CHANNEL_PARAM_DEFAULTS.items():
+        raw = (values or {}).get(key, fallback)
+        if key.startswith('fill'):
+            if isinstance(raw, str):
+                merged[key] = raw.strip().lower() in ('1', 'true', 'yes', 'on')
+            else:
+                merged[key] = bool(raw)
+            continue
         try:
-            value = float((values or {}).get(key, fallback))
+            value = float(raw)
         except (TypeError, ValueError):
             continue
         if not np.isfinite(value):

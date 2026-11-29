@@ -444,6 +444,19 @@ class MainWindow(QMainWindow):
             holder = QWidget()
             holder.setLayout(row)
             channel_form.addRow(f'{label}通道', holder)
+        self.channel_fill_checks = {}
+        fill_row = QHBoxLayout()
+        for key, label in (('fill1', '激进填充'), ('fill2', '保守填充'), ('fill3', '大级别填充')):
+            check = QCheckBox(label)
+            check.setChecked(bool(channel_values.get(key, key == 'fill1')))
+            check.setToolTip('在净中值与通道线之间画半透明趋势带，与原脚本的 fill 开关一致。')
+            check.toggled.connect(self._on_channel_params_changed)
+            self.channel_fill_checks[key] = check
+            fill_row.addWidget(check)
+        fill_row.addStretch()
+        fill_holder = QWidget()
+        fill_holder.setLayout(fill_row)
+        channel_form.addRow('趋势填充', fill_holder)
         self.channel_touch_spin = QDoubleSpinBox()
         self.channel_touch_spin.setRange(0.05, 1.0)
         self.channel_touch_spin.setSingleStep(0.05)
@@ -836,6 +849,7 @@ class MainWindow(QMainWindow):
         values = {key: spin.value() for key, spin in self.channel_spins.items()}
         values['touch'] = self.channel_touch_spin.value()
         values['count'] = self.channel_count_spin.value()
+        values.update({key: check.isChecked() for key, check in self.channel_fill_checks.items()})
         return normalize_params(values)
 
     def _on_channel_params_changed(self, *_args) -> 'None':

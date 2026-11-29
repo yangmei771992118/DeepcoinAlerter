@@ -29,8 +29,7 @@ _CARD_BORDER = QColor(51, 65, 85)
 _ACCENT = '#3b82f6'
 _DRAW_COLOR = '#eab308'
 _DRAW_MODES = ('trend', 'horizontal', 'rect')
-# 对应脚本 fill1/fill2/fill3 的默认值：激进填充开，保守与大级别默认关
-_CHANNEL_FILL_LEVELS = ('激进',)
+_CHANNEL_FILL_KEYS = {'激进': 'fill1', '保守': 'fill2', '大级别': 'fill3'}
 
 
 def _segment_distance(point: 'QPointF', start: 'QPointF', end: 'QPointF') -> 'float':
@@ -461,9 +460,10 @@ class MarketChart(pg.GraphicsLayoutWidget):
         highs_visible = pd.to_numeric(frame['high'], errors='coerce').to_numpy(dtype=float)[window]
         lows_visible = pd.to_numeric(frame['low'], errors='coerce').to_numpy(dtype=float)[window]
         midpoint = (opens_visible + highs_visible + lows_visible + closes_visible) / 4.0
+        fill_flags = {name: bool(self._channel_params.get(key, False)) for name, key in _CHANNEL_FILL_KEYS.items()}
         for group in groups:
             name = group['name']
-            if name in _CHANNEL_FILL_LEVELS:
+            if fill_flags.get(name):
                 direction = group['direction'][window]
                 self._draw_channel_fill(times, midpoint, group['lower'][window], direction == 1, '#00B883')
                 self._draw_channel_fill(times, midpoint, group['upper'][window], direction == -1, '#E84A54')

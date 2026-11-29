@@ -228,6 +228,16 @@ class ChannelParamsTest(unittest.TestCase):
         levels = levels_from_params(normalize_params({'n1': 30, 'm1': 3.0, 'n2': 90, 'm2': 9.0, 'n3': 300, 'm3': 30.0}))
         self.assertEqual(levels, (('激进', 30, 3.0), ('保守', 90, 9.0), ('大级别', 300, 30.0)))
 
+    def test_fill_flags_normalized_as_bool(self):
+        defaults = normalize_params()
+        self.assertTrue(defaults['fill1'])
+        self.assertFalse(defaults['fill2'])
+        self.assertFalse(defaults['fill3'])
+        params = normalize_params({'fill1': False, 'fill2': 'true', 'fill3': 1})
+        self.assertFalse(params['fill1'])
+        self.assertTrue(params['fill2'])
+        self.assertTrue(params['fill3'])
+
     def test_custom_levels_change_channel_geometry(self):
         frame = make_frame()
         default = compute_channels(frame)
