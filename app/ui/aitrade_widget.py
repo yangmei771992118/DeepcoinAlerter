@@ -284,8 +284,9 @@ class AitradeWidget(QWidget):
     start_requested = Signal(dict)
     stop_requested = Signal()
     configs_changed = Signal(dict)
+    channels_enabled_changed = Signal(bool)
 
-    def __init__(self, token: 'str' = '', symbols: 'str' = _DEFAULT_SYMBOLS_TEXT, poll_seconds: 'float' = 5.0, timeframe: 'str' = '15m', sound_enabled: 'bool' = True, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, symbol_configs: 'dict | None' = None, quiet_enabled: 'bool' = False, quiet_start: 'str' = '23:00', quiet_end: 'str' = '07:00', min_confidence: 'float' = 55.0, voice_enabled: 'bool' = True, ws_enabled: 'bool' = True, store=None, parent=None) -> 'None':
+    def __init__(self, token: 'str' = '', symbols: 'str' = _DEFAULT_SYMBOLS_TEXT, poll_seconds: 'float' = 5.0, timeframe: 'str' = '15m', sound_enabled: 'bool' = True, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, symbol_configs: 'dict | None' = None, quiet_enabled: 'bool' = False, quiet_start: 'str' = '23:00', quiet_end: 'str' = '07:00', min_confidence: 'float' = 55.0, voice_enabled: 'bool' = True, ws_enabled: 'bool' = True, channels_enabled: 'bool' = True, store=None, parent=None) -> 'None':
         super().__init__(parent)
         self.store = store
         self._drawing_key: 'tuple[str, str] | None' = None
@@ -304,11 +305,11 @@ class AitradeWidget(QWidget):
         self._freshness_timer.setInterval(1000)
         self._freshness_timer.timeout.connect(self._refresh_freshness)
         self._freshness_timer.start()
-        self._build_ui(token, symbols, poll_seconds, timeframe, sound_enabled, move_threshold_pct, move_window_minutes, cooldown_seconds, quiet_enabled, quiet_start, quiet_end, min_confidence, voice_enabled, ws_enabled)
+        self._build_ui(token, symbols, poll_seconds, timeframe, sound_enabled, move_threshold_pct, move_window_minutes, cooldown_seconds, quiet_enabled, quiet_start, quiet_end, min_confidence, voice_enabled, ws_enabled, channels_enabled)
         self._draw_shortcut = QShortcut(QKeySequence('Ctrl+H'), self)
         self._draw_shortcut.activated.connect(self._shortcut_toggle_drawings)
 
-    def _build_ui(self, token: 'str', symbols: 'str', poll_seconds: 'float', timeframe: 'str', sound_enabled: 'bool', move_threshold_pct: 'float', move_window_minutes: 'float', cooldown_seconds: 'float', quiet_enabled: 'bool', quiet_start: 'str', quiet_end: 'str', min_confidence: 'float', voice_enabled: 'bool', ws_enabled: 'bool') -> 'None':
+    def _build_ui(self, token: 'str', symbols: 'str', poll_seconds: 'float', timeframe: 'str', sound_enabled: 'bool', move_threshold_pct: 'float', move_window_minutes: 'float', cooldown_seconds: 'float', quiet_enabled: 'bool', quiet_start: 'str', quiet_end: 'str', min_confidence: 'float', voice_enabled: 'bool', ws_enabled: 'bool', channels_enabled: 'bool') -> 'None':
         root = QVBoxLayout(self)
         bar = QHBoxLayout()
         self.symbols_edit = QLineEdit(symbols)
@@ -497,9 +498,12 @@ class AitradeWidget(QWidget):
         self.hide_check.toggled.connect(self._toggle_drawings_visible)
         draw_bar.addWidget(self.hide_check)
         self.channel_check = QCheckBox('ATR通道')
-        self.channel_check.setChecked(True)
-        self.channel_check.setToolTip('显示激进/保守/大级别三档 ATR 通道，触碰防线且多级共振时在图上标注')
+        self.channel_check.setChecked(bool(channels_enabled))
+        self.channel_check.setToolTip('显示激进/保守/大级别三档 ATR 通道；关闭后图上隐藏，同时暂停通道共振警报')
         self.channel_check.toggled.connect(self.chart.set_channels_enabled)
+        self.channel_check.toggled.connect(self.channels_enabled_changed.emit)
+        if not channels_enabled:
+            self.chart.set_channels_enabled(False)
         draw_bar.addWidget(self.channel_check)
         draw_hint = QLabel('左键绘制，按住线条或端点可拖动，右键点击线条可删除')
         draw_hint.setObjectName('muted')

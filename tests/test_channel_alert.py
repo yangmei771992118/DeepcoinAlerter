@@ -102,6 +102,21 @@ class ChannelAlertTest(unittest.TestCase):
             self.assertEqual(self.worker._channel_summary(self.frame.iloc[:30]), [])
         mocked.assert_not_called()
 
+    def test_channels_disabled_skips_alert_and_summary(self):
+        self.worker.set_channels_enabled(False)
+        with mock.patch.object(worker_module, 'compute_channels') as mocked:
+            self.assertIsNone(self.worker._channel_alert(self.state, 'BINANCE:ETHUSDT', self.frame))
+            self.assertEqual(self.worker._channel_summary(self.frame), [])
+        mocked.assert_not_called()
+        self.worker.set_channels_enabled(True)
+        with mock.patch.object(worker_module, 'compute_channels', return_value=_channels(len(self.frame))):
+            self.assertTrue(self.worker._channel_summary(self.frame))
+
+    def test_channels_disabled_from_constructor(self):
+        worker = AitradeWorker('token', ['BINANCE:ETHUSDT'], '15m', channels_enabled=False)
+        self.assertFalse(worker.channels_enabled)
+        worker.deleteLater()
+
     def test_channel_params_flow_into_compute(self):
         with mock.patch.object(worker_module, 'compute_channels', return_value=_channels(len(self.frame))) as mocked:
             self.worker.set_channel_params({'n1': 30, 'm1': 3.0, 'touch': 0.3, 'count': 3,

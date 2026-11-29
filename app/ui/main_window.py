@@ -249,7 +249,7 @@ class MainWindow(QMainWindow):
         self.timeframe_combo.currentTextChanged.connect(self._selection_changed)
         self.tabs = QTabWidget()
         self.tabs.addTab(self._create_live_tab(), '实时分析')
-        self.aitrade_widget = AitradeWidget(token=self.store.get_setting('aitrade_token') or '', symbols=self.store.get_setting('aitrade_symbols') or ','.join(DEFAULT_SYMBOLS[:2]), poll_seconds=float(self.store.get_setting('aitrade_poll') or 5), timeframe=self.store.get_setting('aitrade_timeframe') or '15m', sound_enabled=(self.store.get_setting('aitrade_sound') or '1') == '1', move_threshold_pct=float(self.store.get_setting('aitrade_move_pct') or 1.0), move_window_minutes=float(self.store.get_setting('aitrade_move_window') or 5), cooldown_seconds=float(self.store.get_setting('aitrade_cooldown') or 120), symbol_configs=self._load_symbol_configs(), quiet_enabled=(self.store.get_setting('aitrade_quiet_enabled') or '0') == '1', quiet_start=self.store.get_setting('aitrade_quiet_start') or '23:00', quiet_end=self.store.get_setting('aitrade_quiet_end') or '07:00', min_confidence=float(self.store.get_setting('aitrade_min_confidence') or 55), voice_enabled=(self.store.get_setting('aitrade_voice') or '1') == '1', ws_enabled=(self.store.get_setting('aitrade_ws') or '1') == '1', store=self.store)
+        self.aitrade_widget = AitradeWidget(token=self.store.get_setting('aitrade_token') or '', symbols=self.store.get_setting('aitrade_symbols') or ','.join(DEFAULT_SYMBOLS[:2]), poll_seconds=float(self.store.get_setting('aitrade_poll') or 5), timeframe=self.store.get_setting('aitrade_timeframe') or '15m', sound_enabled=(self.store.get_setting('aitrade_sound') or '1') == '1', move_threshold_pct=float(self.store.get_setting('aitrade_move_pct') or 1.0), move_window_minutes=float(self.store.get_setting('aitrade_move_window') or 5), cooldown_seconds=float(self.store.get_setting('aitrade_cooldown') or 120), symbol_configs=self._load_symbol_configs(), quiet_enabled=(self.store.get_setting('aitrade_quiet_enabled') or '0') == '1', quiet_start=self.store.get_setting('aitrade_quiet_start') or '23:00', quiet_end=self.store.get_setting('aitrade_quiet_end') or '07:00', min_confidence=float(self.store.get_setting('aitrade_min_confidence') or 55), voice_enabled=(self.store.get_setting('aitrade_voice') or '1') == '1', ws_enabled=(self.store.get_setting('aitrade_ws') or '1') == '1', channels_enabled=(self.store.get_setting('aitrade_channels_enabled') or '1') == '1', store=self.store)
         self.aitrade_widget.start_requested.connect(self._start_aitrade)
         self.aitrade_widget.stop_requested.connect(self._stop_aitrade)
         self.aitrade_widget.configs_changed.connect(self._save_symbol_configs)
@@ -262,6 +262,7 @@ class MainWindow(QMainWindow):
         self.aitrade_widget.quiet_check.toggled.connect(self._on_quiet_changed)
         self.aitrade_widget.quiet_start.timeChanged.connect(self._on_quiet_changed)
         self.aitrade_widget.quiet_end.timeChanged.connect(self._on_quiet_changed)
+        self.aitrade_widget.channels_enabled_changed.connect(self._on_channels_enabled_changed)
         self.aitrade_widget.set_channel_params(self._channel_params())
         self.tabs.addTab(self.aitrade_widget, '实时分析')
         self.aitrade_history = AitradeHistoryWidget(self.store)
@@ -595,8 +596,9 @@ class MainWindow(QMainWindow):
         quiet_end = parameters.get('quiet_end') or '07:00'
         sound_categories = self._sound_categories()
         channel_params = self._channel_params()
+        channels_enabled = self.aitrade_widget.channel_check.isChecked()
         max_alerts = int(self.alert_rate_spin.value())
-        for key, value in (('aitrade_token', token), ('aitrade_symbols', ','.join(symbols)), ('aitrade_timeframe', parameters['timeframe']), ('aitrade_poll', str(parameters['poll_seconds'])), ('aitrade_sound', '1' if parameters.get('sound_enabled') else '0'), ('aitrade_voice', '1' if parameters.get('voice_enabled') else '0'), ('aitrade_move_pct', str(parameters.get('move_threshold_pct', 1.0))), ('aitrade_move_window', str(parameters.get('move_window_minutes', 5.0))), ('aitrade_cooldown', str(parameters.get('cooldown_seconds', 120.0))), ('aitrade_symbol_configs', json.dumps(symbol_configs, ensure_ascii=False)), ('aitrade_quiet_enabled', '1' if quiet_enabled else '0'), ('aitrade_quiet_start', quiet_start), ('aitrade_quiet_end', quiet_end), ('aitrade_min_confidence', str(parameters.get('min_confidence', 55.0))), ('aitrade_ws', '1' if ws_enabled else '0'), ('aitrade_sound_categories', json.dumps(sound_categories, ensure_ascii=False)), ('aitrade_alert_rate', str(max_alerts))):
+        for key, value in (('aitrade_token', token), ('aitrade_symbols', ','.join(symbols)), ('aitrade_timeframe', parameters['timeframe']), ('aitrade_poll', str(parameters['poll_seconds'])), ('aitrade_sound', '1' if parameters.get('sound_enabled') else '0'), ('aitrade_voice', '1' if parameters.get('voice_enabled') else '0'), ('aitrade_move_pct', str(parameters.get('move_threshold_pct', 1.0))), ('aitrade_move_window', str(parameters.get('move_window_minutes', 5.0))), ('aitrade_cooldown', str(parameters.get('cooldown_seconds', 120.0))), ('aitrade_symbol_configs', json.dumps(symbol_configs, ensure_ascii=False)), ('aitrade_quiet_enabled', '1' if quiet_enabled else '0'), ('aitrade_quiet_start', quiet_start), ('aitrade_quiet_end', quiet_end), ('aitrade_min_confidence', str(parameters.get('min_confidence', 55.0))), ('aitrade_ws', '1' if ws_enabled else '0'), ('aitrade_sound_categories', json.dumps(sound_categories, ensure_ascii=False)), ('aitrade_alert_rate', str(max_alerts)), ('aitrade_channels_enabled', '1' if channels_enabled else '0')):
             self.store.set_setting(key, value)
         self._stop_aitrade_stream()
         if ws_enabled:
@@ -604,7 +606,7 @@ class MainWindow(QMainWindow):
             self.aitrade_stream.health_changed.connect(self._on_stream_health)
             self.aitrade_widget.set_stream_status(False, '连接中…')
             self.aitrade_stream.start()
-        worker = AitradeWorker(token=token, symbols=symbols, timeframe=parameters['timeframe'], poll_seconds=parameters['poll_seconds'], move_threshold_pct=parameters.get('move_threshold_pct', 1.0), move_window_minutes=parameters.get('move_window_minutes', 5.0), cooldown_seconds=parameters.get('cooldown_seconds', 120.0), store=self.store, symbol_configs=symbol_configs, quiet_range=(quiet_start, quiet_end) if quiet_enabled else None, min_confidence=float(parameters.get('min_confidence', 55.0)), sound_enabled=bool(parameters.get('sound_enabled', True)), stream=self.aitrade_stream if ws_enabled else None, sound_categories=sound_categories, max_alerts_per_minute=max_alerts, channel_params=channel_params, parent=self)
+        worker = AitradeWorker(token=token, symbols=symbols, timeframe=parameters['timeframe'], poll_seconds=parameters['poll_seconds'], move_threshold_pct=parameters.get('move_threshold_pct', 1.0), move_window_minutes=parameters.get('move_window_minutes', 5.0), cooldown_seconds=parameters.get('cooldown_seconds', 120.0), store=self.store, symbol_configs=symbol_configs, quiet_range=(quiet_start, quiet_end) if quiet_enabled else None, min_confidence=float(parameters.get('min_confidence', 55.0)), sound_enabled=bool(parameters.get('sound_enabled', True)), stream=self.aitrade_stream if ws_enabled else None, sound_categories=sound_categories, max_alerts_per_minute=max_alerts, channel_params=channel_params, channels_enabled=channels_enabled, parent=self)
         worker.snapshot_ready.connect(self.aitrade_widget.show_snapshot)
         worker.snapshot_ready.connect(self.volatility_widget.update_snapshot)
         worker.volatility_alert.connect(self._on_aitrade_volatility)
@@ -877,6 +879,12 @@ class MainWindow(QMainWindow):
         worker = self.aitrade_worker
         if worker is not None:
             worker.set_channel_params(values)
+
+    def _on_channels_enabled_changed(self, enabled: 'bool') -> 'None':
+        self.store.set_setting('aitrade_channels_enabled', '1' if enabled else '0')
+        worker = self.aitrade_worker
+        if worker is not None:
+            worker.set_channels_enabled(bool(enabled))
 
     def _on_alert_rate_changed(self, value: 'int') -> 'None':
         self.store.set_setting('aitrade_alert_rate', str(int(value)))

@@ -116,7 +116,7 @@ class AitradeWorker(QThread):
     health_changed = Signal(bool, str)
     error_occurred = Signal(str)
 
-    def __init__(self, token: 'str', symbols: 'list[str]', timeframe: 'str' = '15m', poll_seconds: 'float' = 5.0, history_limit: 'int' = 400, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, store=None, symbol_configs: 'dict | None' = None, quiet_range: 'tuple[str, str] | None' = None, min_confidence: 'float' = 50.0, sound_enabled: 'bool' = True, stream=None, sound_categories: 'dict | None' = None, max_alerts_per_minute: 'int' = 8, parent=None, channel_params: 'dict | None' = None) -> 'None':
+    def __init__(self, token: 'str', symbols: 'list[str]', timeframe: 'str' = '15m', poll_seconds: 'float' = 5.0, history_limit: 'int' = 400, move_threshold_pct: 'float' = 1.0, move_window_minutes: 'float' = 5.0, cooldown_seconds: 'float' = 120.0, store=None, symbol_configs: 'dict | None' = None, quiet_range: 'tuple[str, str] | None' = None, min_confidence: 'float' = 50.0, sound_enabled: 'bool' = True, stream=None, sound_categories: 'dict | None' = None, max_alerts_per_minute: 'int' = 8, parent=None, channel_params: 'dict | None' = None, channels_enabled: 'bool' = True) -> 'None':
         super().__init__(parent)
         self.token = token
         self.symbols = list(dict.fromkeys(item.strip() for item in symbols if item.strip()))
@@ -134,6 +134,7 @@ class AitradeWorker(QThread):
         self.stream = stream
         self.sound_categories = {key: bool(value) for key, value in (sound_categories or {'volatility': True, 'proximity': True, 'squeeze': True, 'volume': False, 'channel': True}).items()}
         self.channel_params = normalize_params(channel_params)
+        self.channels_enabled = bool(channels_enabled)
         self.max_alerts_per_minute = max(1, int(max_alerts_per_minute))
         self._last_direction: 'dict[str, Direction]' = {}
         self._pending: 'dict[str, list[dict]]' = {}
@@ -157,6 +158,10 @@ class AitradeWorker(QThread):
 
     def set_channel_params(self, values: 'dict') -> 'None':
         self.channel_params = normalize_params(values)
+
+    def set_channels_enabled(self, enabled: 'bool') -> 'None':
+        '''关闭 ATR 通道显示时，后台也不再生成本类警报。'''
+        self.channels_enabled = bool(enabled)
 
     def set_alert_rate_limit(self, value: 'int') -> 'None':
         self.max_alerts_per_minute = max(1, int(value))
@@ -337,6 +342,8 @@ class AitradeWorker(QThread):
 
     def _channel_alert(self, state: '_SymbolState', symbol: 'str', frame, latency: 'dict | None' = None) -> 'dict | None':
         '''三档 ATR 通道：仅在多级共振或共振翻转时提醒，且每根已收盘 K 线最多一次。'''
+        if not self.channels_enabled:
+            return None
         if frame is None or len(frame) < 60:
             return None
         last_bar = int(frame['open_time'].iloc[-1])
@@ -383,6 +390,8 @@ class AitradeWorker(QThread):
 
     def _channel_summary(self, frame) -> 'list[dict]':
         '''卡片用摘要：三档通道当前有效防线与方向。'''
+        if not self.channels_enabled:
+            return []
         if frame is None or len(frame) < 60:
             return []
         data = compute_channels(frame, touch_atr=self.channel_params['touch'],
