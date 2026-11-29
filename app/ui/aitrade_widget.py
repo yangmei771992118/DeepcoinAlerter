@@ -466,6 +466,10 @@ class AitradeWidget(QWidget):
         clear_button.setToolTip('删除当前品种与周期的全部划线')
         clear_button.clicked.connect(self._clear_drawings)
         draw_bar.addWidget(clear_button)
+        self.reset_view_button = QPushButton('复位视图')
+        self.reset_view_button.setToolTip('放大或拖动过图表后，点这里恢复自动缩放并跟随最新行情')
+        self.reset_view_button.clicked.connect(self.chart.reset_view)
+        draw_bar.addWidget(self.reset_view_button)
         self.snap_check = QCheckBox('吸附K线')
         self.snap_check.setChecked(True)
         self.snap_check.setToolTip('画线和拖动时自动吸附到最近 K 线的时间与开高低收')
@@ -1096,6 +1100,7 @@ class AitradeWidget(QWidget):
         drawing_scope = (str(prediction.symbol), str(prediction.timeframe))
         if drawing_scope != self._drawing_key:
             self._drawing_key = drawing_scope
+            self.chart.reset_view()
             self._reload_drawings()
         price_color = self._price_colors.get(symbol, '#f8fafc')
         if payload.get('stale') or self._stale:

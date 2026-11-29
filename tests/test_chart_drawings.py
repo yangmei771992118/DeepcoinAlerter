@@ -189,6 +189,21 @@ class ChartDrawingRenderTests(unittest.TestCase):
         self.assertFalse(self.chart._drawing_items[0].isVisible())
         self.assertIsNone(self.chart._edit_target(self.chart.price_plot.vb.mapViewToScene(QPointF(1_700_002_000.0, 105.0))))
 
+    def test_manual_zoom_survives_refresh_until_reset(self):
+        self.chart.price_plot.vb.setXRange(1_700_001_000.0, 1_700_002_000.0, padding=0.0)
+        self.chart._on_manual_view()
+        before = self.chart.price_plot.vb.viewRange()[0]
+        self.chart.update_market(_frame(), 300)
+        QApplication.processEvents()
+        after = self.chart.price_plot.vb.viewRange()[0]
+        self.assertAlmostEqual(after[0], before[0], delta=5.0)
+        self.assertAlmostEqual(after[1], before[1], delta=5.0)
+        self.chart.reset_view()
+        self.chart.update_market(_frame(), 300)
+        QApplication.processEvents()
+        reset_range = self.chart.price_plot.vb.viewRange()[0]
+        self.assertGreater(reset_range[1] - reset_range[0], (before[1] - before[0]) * 2)
+
     def _viewport_point(self, timestamp: 'float', price: 'float') -> 'QPoint':
         scene_point = self.chart.price_plot.vb.mapViewToScene(QPointF(timestamp, price))
         return self.chart.mapFromScene(scene_point)

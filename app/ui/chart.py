@@ -273,6 +273,8 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self._edit_payload: 'dict | None' = None
         self.scene().installEventFilter(self)
         self.price_plot.vb.sigRangeChanged.connect(self._sync_rect_items)
+        self._manual_view = False
+        self.price_plot.vb.sigRangeChangedManually.connect(self._on_manual_view)
 
     @property
     def hover_state(self) -> 'dict | None':
@@ -334,7 +336,7 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self._draw_key_levels(visible, levels)
         self._draw_forecast(visible, projections, last_price)
         self._draw_last_price(visible, last_price)
-        if not was_hovering:
+        if not was_hovering and not self._manual_view:
             self.price_plot.enableAutoRange(axis='xy', enable=True)
             self.volume_plot.enableAutoRange(axis='xy', enable=True)
         self.price_plot.addItem(self._hover_vline, ignoreBounds=True)
@@ -359,6 +361,16 @@ class MarketChart(pg.GraphicsLayoutWidget):
 
     def set_snap_enabled(self, enabled: 'bool') -> 'None':
         self._snap_enabled = bool(enabled)
+
+    def _on_manual_view(self, *_args) -> 'None':
+        '''用户手动缩放或平移后，停止自动跟随，避免刷新时把视图拉回默认范围。'''
+        self._manual_view = True
+
+    def reset_view(self) -> 'None':
+        '''恢复自动缩放，重新跟随最新行情。'''
+        self._manual_view = False
+        self.price_plot.enableAutoRange(axis='xy', enable=True)
+        self.volume_plot.enableAutoRange(axis='xy', enable=True)
 
     def set_drawings_visible(self, visible: 'bool') -> 'None':
         self._draw_visible = bool(visible)
