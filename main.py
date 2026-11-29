@@ -42,7 +42,6 @@ def main() -> 'int':
     config.data_dir.mkdir(parents=True, exist_ok=True)
     configure_logging(config.data_dir)
     lock = QLockFile(str(config.data_dir / 'app.lock'))
-    lock.setStaleLockTime(0)
     if not lock.tryLock(100):
         QMessageBox.information(None, '已经运行', '爱交易行情预判已在运行，请勿重复打开。')
         return 0

@@ -83,6 +83,15 @@ if ($DryRun) {
     exit 0
 }
 
+$gitCommand = Get-Command git -ErrorAction SilentlyContinue
+$isGitRepo = Test-Path (Join-Path $PSScriptRoot '.git')
+if (-not $SkipGit -and $null -ne $gitCommand -and $isGitRepo) {
+    $dirty = & git status --porcelain
+    if ($dirty) {
+        throw '工作区有未提交的修改。请先提交（或加 -SkipGit），避免发布的源码与安装包不一致。'
+    }
+}
+
 if ($version -ne $current.Text) {
     $initText = Read-Text $initPath
     $initUpdated = [regex]::Replace($initText, "__version__\s*=\s*'[0-9]+\.[0-9]+\.[0-9]+'", "__version__ = '$version'")
@@ -114,14 +123,14 @@ if (-not $SkipBuild) {
 
 $installer = Join-Path $PSScriptRoot "installer\DeepcoinAlerter-Setup-$version.exe"
 
-$gitCommand = Get-Command git -ErrorAction SilentlyContinue
-$isGitRepo = Test-Path (Join-Path $PSScriptRoot '.git')
 if (-not $SkipGit -and $null -ne $gitCommand -and $isGitRepo) {
     & git add app/__init__.py install.iss app/integration/updater.py build.ps1 release.ps1
     & git commit -m "release: $tag"
     if ($LASTEXITCODE -ne 0) { Write-Warning '没有可提交的版本变更，继续' }
     & git push
-    if ($LASTEXITCODE -ne 0) { Write-Warning 'git push 失败，请检查凭据；仍会继续创建 Release' }
+    if ($LASTEXITCODE -ne 0) {
+        throw 'git push 失败：版本变更已在本地提交，请修复网络后手动 git push，再用 -Bump none 重试。'
+    }
     $existingTag = & git tag --list $tag
     if (-not $existingTag) {
         & git tag $tag

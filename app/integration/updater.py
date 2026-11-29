@@ -45,8 +45,16 @@ def parse_manifest(data: 'dict') -> 'dict':
 
 def _github_repo(source: 'str') -> 'tuple[str, str] | None':
     '''识别 GitHub 仓库写法：owner/repo 或 https://github.com/owner/repo。'''
-    text = str(source or '').strip()
+    text = str(source or '').strip().rstrip('/\\')
     if not text:
+        return None
+    lower = text.lower()
+    if lower.endswith(('.json', '.yaml', '.yml')):
+        return None
+    if lower.startswith('github.com/'):
+        parts = text.split('/')
+        if len(parts) >= 3:
+            return parts[1], parts[2].removesuffix('.git')
         return None
     if text.startswith('http://') or text.startswith('https://'):
         parsed = urlparse(text)
@@ -57,6 +65,11 @@ def _github_repo(source: 'str') -> 'tuple[str, str] | None':
             return None
         return parts[0], parts[1].removesuffix('.git')
     if re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', text):
+        try:
+            if Path(text).exists():
+                return None
+        except OSError:
+            pass
         owner, repo = text.split('/', 1)
         return owner, repo
     return None
