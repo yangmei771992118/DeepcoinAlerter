@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+installer/
+.venv/
+venv/
+*.log
+*.db
+*.sqlite3
+logs/
+update.json
+爱交易.exe
