@@ -1,0 +1,18 @@
+# 统一使用 LF，避免不同工具或接口写入 CRLF 造成整文件 diff
+* text=auto eol=lf
+
+*.py text eol=lf
+*.ps1 text eol=lf
+*.iss text eol=lf
+*.spec text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.svg text eol=lf
+
+*.wav binary
+*.exe binary
+*.ico binary
+*.png binary
+*.db binary
+*.sqlite3 binary
