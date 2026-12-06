@@ -10,7 +10,7 @@ from app.core.models import Direction, now_ms
 from app.integration.aitrade_client import AITRADE_TIMEFRAMES, DEFAULT_SYMBOLS
 from app.integration.predictor import Prediction, confidence_text
 from app.integration.token_finder import TokenFinderWorker
-from app.ui.chart import MarketChart
+from app.ui.chart import ChartPopupWindow, MarketChart
 from app.ui.sound import play_alert
 from app.ui.voice import shutdown_voice, speak, voice_available
 
@@ -317,6 +317,7 @@ class AitradeWidget(QWidget):
         self._current = ''
         self._running = False
         self._stale = False
+        self._chart_popup = None
         self._symbol_configs = dict(symbol_configs or {})
         self._freshness_timer = QTimer(self)
         self._freshness_timer.setInterval(1000)
@@ -478,6 +479,7 @@ class AitradeWidget(QWidget):
         self.table.cellDoubleClicked.connect(self._configure_symbol)
         left_layout.addWidget(self.table)
         self.chart = MarketChart()
+        self.chart.double_clicked.connect(self._toggle_chart_popup)
         self.chart.drawing_created.connect(self._drawing_created)
         self.chart.drawing_updated.connect(self._drawing_updated)
         self.chart.drawing_removed.connect(self._drawing_removed)
@@ -522,11 +524,16 @@ class AitradeWidget(QWidget):
         if not channels_enabled:
             self.chart.set_channels_enabled(False)
         draw_bar.addWidget(self.channel_check)
-        draw_hint = QLabel('左键绘制，按住线条或端点可拖动，右键点击线条可删除')
+        self.popup_chart_btn = QPushButton('放大查看 ↗')
+        self.popup_chart_btn.setToolTip('在独立最大化窗口中查看大图，数据与主图实时同步；双击图表也可放大')
+        self.popup_chart_btn.clicked.connect(self._toggle_chart_popup)
+        draw_bar.addWidget(self.popup_chart_btn)
+        draw_hint = QLabel('左键绘制，按住线条或端点可拖动，右键点击线条可删除；双击图表可放大')
         draw_hint.setObjectName('muted')
         draw_bar.addWidget(draw_hint)
         draw_bar.addStretch()
         left_layout.addLayout(draw_bar)
+        self.chart.setMinimumHeight(340)
         left_layout.addWidget(self.chart)
         splitter.addWidget(left)
         right = QWidget()
@@ -1117,6 +1124,30 @@ class AitradeWidget(QWidget):
         self.store.clear_chart_drawings(scope[0], scope[1])
         self.chart.set_drawings([])
 
+    def _toggle_chart_popup(self) -> 'None':
+        if self._chart_popup is not None and self._chart_popup.isVisible():
+            self._chart_popup.raise_()
+            self._chart_popup.activateWindow()
+            return
+        self._chart_popup = ChartPopupWindow(self)
+        self._chart_popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._chart_popup.destroyed.connect(self._on_popup_destroyed)
+        self._chart_popup.showMaximized()
+        self._sync_popup_chart()
+
+    def _on_popup_destroyed(self, *_args) -> 'None':
+        self._chart_popup = None
+
+    def _sync_popup_chart(self) -> 'None':
+        popup = self._chart_popup
+        if popup is None or not popup.isVisible():
+            return
+        args = self.chart._last_render
+        if not args:
+            return
+        popup.chart.set_channels_enabled(self.chart._channels_enabled)
+        popup.chart.update_market(*args)
+
     def _render(self, symbol: 'str') -> 'None':
         payload = self._snapshot.get(symbol)
         if not payload:
@@ -1150,6 +1181,7 @@ class AitradeWidget(QWidget):
                     'estimated_resistance_status': estimated_resistance_state,
                 },
             )
+            self._sync_popup_chart()
         drawing_scope = (str(prediction.symbol), str(prediction.timeframe))
         if drawing_scope != self._drawing_key:
             self._drawing_key = drawing_scope

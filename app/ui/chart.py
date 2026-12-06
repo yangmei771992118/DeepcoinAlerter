@@ -6,7 +6,7 @@ import pandas as pd
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPicture
-from PySide6.QtWidgets import QGraphicsRectItem, QWidget
+from PySide6.QtWidgets import QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 from pyqtgraph import GraphicsObject
 from app.analysis.atr_channels import compute_channels, levels_from_params, normalize_params
 from app.analysis.indicators import atr, ema
@@ -1030,3 +1030,29 @@ class MarketChart(pg.GraphicsLayoutWidget):
         if not values.empty:
             return float(values.iloc[-1])
         return 0.0
+
+
+class ChartPopupWindow(QWidget):
+    '''独立最大化的 K 线查看窗口，数据由主图实时同步（复用主图的 _last_render 缓存）。'''
+
+    def __init__(self, parent=None) -> 'None':
+        super().__init__(parent, Qt.WindowType.Window)
+        self.setWindowTitle('K线走势 · 放大查看 - 爱交易行情预判')
+        self.resize(1280, 800)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
+        self.reset_view_button = QPushButton('复位视图')
+        self.reset_view_button.setToolTip('放大或拖动过图表后，点这里恢复自动缩放并跟随最新行情')
+        self.reset_view_button.clicked.connect(self._on_reset_view)
+        bar.addWidget(self.reset_view_button)
+        bar.addStretch(1)
+        hint = QLabel('滚轮缩放 · 拖拽平移 · 双击或点“放大查看”弹出本窗口 · 关闭返回主界面')
+        hint.setObjectName('muted')
+        bar.addWidget(hint)
+        layout.addLayout(bar)
+        self.chart = MarketChart()
+        layout.addWidget(self.chart)
+
+    def _on_reset_view(self) -> 'None':
+        self.chart.reset_view()
