@@ -64,17 +64,20 @@ class PublicWebSocketClient:
             return
         delay = self.reconnect_initial_seconds
         first_attempt = True
-        if not self._stop_event.is_set():
+        while not self._stop_event.is_set():
             await self._emit_state('connecting' if first_attempt else 'reconnecting')
             first_attempt = False
             try:
                 async with websockets.connect(self.url, ping_interval=self.heartbeat_seconds, ping_timeout=self.heartbeat_timeout_seconds) as websocket:
                     self._websocket = websocket
                     self.last_error = None
+                    delay = self.reconnect_initial_seconds
                     await self._emit_state('connected')
                     if self.subscribe_payload is not None:
                         await websocket.send(json.dumps(self.subscribe_payload, ensure_ascii=False, separators=(',', ':')))
                     async for raw_message in websocket:
+                        if self._stop_event.is_set():
+                            break
                         if isinstance(raw_message, bytes):
                             raw_message = raw_message.decode('utf-8')
                         message = json.loads(raw_message)
@@ -83,6 +86,12 @@ class PublicWebSocketClient:
                 raise
             except Exception as exc:
                 self.last_error = exc
+            finally:
+                self._websocket = None
+            if self._stop_event.is_set():
+                break
+            await self._wait_before_reconnect(delay)
+            delay = min(delay * 2, self.reconnect_max_seconds)
         await self._emit_state('stopped')
 
     def start(self) -> 'asyncio.Task[None]':
