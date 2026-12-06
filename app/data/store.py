@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS aitrade_events (
     regime TEXT,
     strength TEXT,
     location TEXT,
+    stop_loss REAL NOT NULL DEFAULT 0,
+    take_profit REAL NOT NULL DEFAULT 0,
+    invalid_level REAL NOT NULL DEFAULT 0,
     effective INTEGER NOT NULL DEFAULT 0,
     notified INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL
@@ -97,6 +100,9 @@ class SQLiteStore:
                 connection.execute("UPDATE aitrade_events SET effective=-1 WHERE outcome='hit'")
             if 'notified' not in columns:
                 connection.execute('ALTER TABLE aitrade_events ADD COLUMN notified INTEGER NOT NULL DEFAULT 1')
+            for name, column_type in (('stop_loss', 'REAL'), ('take_profit', 'REAL'), ('invalid_level', 'REAL')):
+                if name not in columns:
+                    connection.execute(f'ALTER TABLE aitrade_events ADD COLUMN {name} {column_type} NOT NULL DEFAULT 0')
             sample_columns = {str(row['name']) for row in connection.execute('PRAGMA table_info(forecast_samples)').fetchall()}
             for name, column_type in (('trend', 'INTEGER'), ('vol_bucket', 'INTEGER'), ('atr_pct', 'REAL')):
                 if name not in sample_columns:
@@ -335,13 +341,16 @@ class SQLiteStore:
             event.get('regime'),
             event.get('strength'),
             event.get('location'),
+            float(event.get('stop_loss') or 0.0),
+            float(event.get('take_profit') or 0.0),
+            float(event.get('invalid_level') or 0.0),
             int(event.get('effective') or 0),
             int(event.get('notified', 1)),
             int(event.get('created_at') or now_ms()),
         )
         with self._connection() as connection:
             cursor = connection.execute(
-                '\n                INSERT INTO aitrade_events (\n                    symbol, timeframe, kind, direction, confidence, price, atr_pct,\n                    change_pct, window_minutes, stance, message, bar_time,\n                    due_bar_time, outcome, outcome_price, regime, strength,\n                    location, effective, notified, created_at\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ',
+                '\n                INSERT INTO aitrade_events (\n                    symbol, timeframe, kind, direction, confidence, price, atr_pct,\n                    change_pct, window_minutes, stance, message, bar_time,\n                    due_bar_time, outcome, outcome_price, regime, strength,\n                    location, stop_loss, take_profit, invalid_level, effective, notified, created_at\n                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n                ',
                 values,
             )
             return int(cursor.lastrowid)

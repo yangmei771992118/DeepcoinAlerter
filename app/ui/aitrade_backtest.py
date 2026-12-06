@@ -84,12 +84,13 @@ class AitradeBacktestWidget(QWidget):
             f"样本：{result.bars} 根已收盘 K 线\n"
             f"信号：{result.signals} 个（多头 {result.long['signals']} / 空头 {result.short['signals']}）\n"
             f"已结算：{result.settled} 个；待结算：{result.pending} 个\n"
-            f"方向命中：{result.hits}/{result.settled}（{hit_rate:.1f}%）\n"
-            f"有效命中：{result.effective_hits}/{result.settled}（{effective_rate:.1f}%，阈值按信号 ATR）\n"
+            f"有效命中：{result.effective_hits}/{result.settled}（{effective_rate:.1f}%，阈值按信号 ATR，与置信度校准同口径·主参考）\n"
+            f"方向命中：{result.hits}/{result.settled}（{hit_rate:.1f}%，收盘价口径含微涨·辅参考）\n"
             f"多头命中：{result.long['hits']}/{result.long['settled']}（{long_rate:.1f}%）\n"
             f"空头命中：{result.short['hits']}/{result.short['settled']}（{short_rate:.1f}%）\n"
             f"未中：{result.misses} 个\n\n"
             f"说明：回测按“突破后回踩确认”规则逐根滚动，只有当时已收盘的 K 线可见；"
+            f"命中判定含止损/止盈路径（持有期先触止损记未中、先触止盈记命中，同一根内止损优先）；"
             f"结果用于检验规则参数，不代表未来收益。\n"
         )
         self.status_label.setText('回测完成')

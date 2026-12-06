@@ -103,6 +103,8 @@ class AitradeBacktestWorker(QThread):
                             'bar_time': int(prediction.bar_time),
                             'price': float(prediction.price),
                             'atr_pct': float(prediction.atr_pct),
+                            'stop_loss': float(prediction.stop_loss),
+                            'take_profit': float(prediction.take_profit),
                         }
                         signals.append(signal)
                         result.signals += 1
@@ -113,22 +115,56 @@ class AitradeBacktestWorker(QThread):
                     percent = int((index - 80) / max(1, total) * 100)
                     self.progress.emit(percent, f'已回测 {index + 1}/{len(primary)} 根')
 
-            closes = {int(row['open_time']): float(row['close']) for _, row in primary.iterrows()}
+            bars = {int(row['open_time']): {'high': float(row['high']), 'low': float(row['low']), 'close': float(row['close'])} for _, row in primary.iterrows()}
+            bar_keys = sorted(bars)
             for signal in signals:
                 due = signal['bar_time'] + HORIZON_BARS * period_ms
-                close = closes.get(due)
-                if close is None:
+                bar = bars.get(due)
+                settle_open = due
+                if bar is None:
+                    later = [key for key in bar_keys if key >= due]
+                    if later:
+                        settle_open = later[0]
+                        bar = bars[settle_open]
+                if bar is None or settle_open - due > 20 * period_ms:
                     result.pending += 1
                     continue
                 result.settled += 1
                 direction = signal['direction']
-                hit = close > signal['price'] if direction == Direction.LONG else close < signal['price']
+                entry = float(signal['price'])
+                stop = float(signal.get('stop_loss') or 0.0)
+                take = float(signal.get('take_profit') or 0.0)
+                bar_time = int(signal['bar_time'])
+                outcome_price = float(bar['close'])
+                hit = False
+                path_resolved = False
+                # 有止损止盈时按持有期路径判定：先触止损记未中、先触止盈记命中，
+                # 同一根内止损优先（保守）；无价位的旧/非确认信号回退收盘价口径。
+                if entry > 0 and stop > 0 and take > 0:
+                    held = [key for key in bar_keys if bar_time < key <= due]
+                    for key in held:
+                        hb = bars[key]
+                        high, low = float(hb['high']), float(hb['low'])
+                        if direction == Direction.LONG:
+                            if low <= stop:
+                                hit = False; path_resolved = True; outcome_price = stop; break
+                            if high >= take:
+                                hit = True; path_resolved = True; outcome_price = take; break
+                        else:
+                            if high >= stop:
+                                hit = False; path_resolved = True; outcome_price = stop; break
+                            if low <= take:
+                                hit = True; path_resolved = True; outcome_price = take; break
+                if not path_resolved:
+                    close = float(bar['close'])
+                    hit = close > entry if direction == Direction.LONG else close < entry
+                    outcome_price = close
                 side = result.long if direction == Direction.LONG else result.short
                 side['settled'] += 1
                 if hit:
                     result.hits += 1
                     side['hits'] += 1
-                    if abs(close / signal['price'] - 1.0) * 100 >= _effective_threshold(signal['atr_pct']):
+                    if abs(outcome_price / entry - 1.0) * 100 >= _effective_threshold(signal['atr_pct']):
                         result.effective_hits += 1
                 else:
                     result.misses += 1

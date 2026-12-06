@@ -34,6 +34,7 @@ _HEALTH_CACHE_SECONDS = 60.0
 _DRIFT_SETTLED_MIN = 60
 _STREAM_FAST_SECONDS = 2.0
 _INCREMENTAL_MIN_SECONDS = 4.0
+_5M_INCREMENTAL_MIN_SECONDS = 15.0
 _TICK_MAX_AGE_MS = 5000
 _TICK_MAX_DEVIATION = 0.05
 _FORECAST_CACHE_BARS = 4000
@@ -77,16 +78,29 @@ def _valid_candle(candle: 'dict', reference_close: 'float | None' = None) -> 'bo
     return True
 
 
-def _closed_candles(items: 'list[tuple[int, dict]]') -> 'list[dict]':
-    '''出现下一根 K 线后，上一根才算已收盘；始终排除最新一根，不依赖本地时钟。'''
-    if len(items) < 2:
+def _closed_candles(items: 'list[tuple[int, dict]]', period_ms: 'int | None' = None, now_ms_value: 'int | None' = None) -> 'list[dict]':
+    '''出现下一根 K 线后，上一根才算已收盘。
+
+    默认始终排除最新一根（不依赖本地时钟，假设 feed 最后一根为未收盘线）。
+    当传入 period_ms 与当前毫秒时间戳时，会校验最后一根是否已收盘：若 feed
+    未返回未收盘线（最后一根 close_time 已过），则不再丢弃它，避免少算一根
+    已收盘 K 线，从而减少预判与通道的延迟。
+    '''
+    if not items:
         return []
-    return [candle for _, candle in items[:-1]]
+    candles = [candle for _, candle in items]
+    if period_ms is not None and now_ms_value is not None:
+        last_close_ms = int(items[-1][0]) * 1000 + int(period_ms)
+        if last_close_ms <= now_ms_value:
+            return candles
+    if len(candles) < 2:
+        return []
+    return candles[:-1]
 
 
 class _SymbolState:
 
-    __slots__ = ('raw', 'raw5m', 'last_alert', 'last_full', 'last_incremental', 'last_alert_direction', 'last_alert_magnitude', 'last_forecast_bar', 'early_times', 'squeeze_active', 'channel_bar_time')
+    __slots__ = ('raw', 'raw5m', 'last_alert', 'last_full', 'last_incremental', 'last_alert_direction', 'last_alert_magnitude', 'last_forecast_bar', 'early_times', 'squeeze_active', 'channel_bar_time', 'last_5m_incremental')
 
     def __init__(self, timeframes: 'list[str]') -> 'None':
         self.raw: 'dict[str, dict[int, dict]]' = {item: {} for item in timeframes}
@@ -100,6 +114,7 @@ class _SymbolState:
         self.early_times: 'dict[str, float]' = {}
         self.squeeze_active = False
         self.channel_bar_time = 0
+        self.last_5m_incremental = 0.0
 
 
 def _minutes_of_day(text: 'str') -> 'int | None':
@@ -586,7 +601,7 @@ class AitradeWorker(QThread):
             self._last_direction[symbol] = None
             return
         observed = prediction.confidence < self.min_confidence
-        event = {'symbol': symbol, 'timeframe': self.timeframe, 'kind': 'predict', 'direction': direction.value, 'confidence': float(prediction.confidence), 'price': float(prediction.price), 'atr_pct': float(prediction.atr_pct), 'bar_time': bar_time, 'due_bar_time': bar_time + _PREDICT_HORIZON_BARS * int(period_ms), 'stance': prediction.stance, 'message': f'{direction.label} · 置信度 {confidence_text(prediction.confidence)} · {prediction.stance}' + ('（低置信观察）' if observed else ''), 'regime': prediction.regime, 'strength': prediction.strength, 'location': prediction.location, 'notified': 0 if observed else 1, 'created_at': now_ms()}
+        event = {'symbol': symbol, 'timeframe': self.timeframe, 'kind': 'predict', 'direction': direction.value, 'confidence': float(prediction.confidence), 'price': float(prediction.price), 'atr_pct': float(prediction.atr_pct), 'bar_time': bar_time, 'due_bar_time': bar_time + _PREDICT_HORIZON_BARS * int(period_ms), 'stance': prediction.stance, 'message': f'{direction.label} · 置信度 {confidence_text(prediction.confidence)} · {prediction.stance}' + ('（低置信观察）' if observed else ''), 'regime': prediction.regime, 'strength': prediction.strength, 'location': prediction.location, 'stop_loss': float(prediction.stop_loss), 'take_profit': float(prediction.take_profit), 'invalid_level': float(prediction.invalid_level), 'notified': 0 if observed else 1, 'created_at': now_ms()}
         try:
             event['id'] = self.store.save_aitrade_event(event)
         except Exception as exc:
@@ -595,41 +610,84 @@ class AitradeWorker(QThread):
         self._last_direction[symbol] = direction
         self._pending.setdefault(symbol, []).append(event)
 
-    def _settle(self, symbol: 'str', closes: 'dict[int, float]', period_ms: 'int') -> 'None':
-        '''按到期 K 线的收盘价结算，避免用扫描时的浮动价造成统计偏差。'''
+    def _settle(self, symbol: 'str', bars: 'dict[int, dict]', period_ms: 'int') -> 'None':
+        '''按到期 K 线结算；若信号记录了止损/止盈，则优先按持有期路径判定。
+
+        路径判定：从信号 bar 之后到到期 bar，逐根检查 high/low——先触止损（含失效位）
+        记未中、先触止盈记命中；同一根内止损优先（保守，与回测假设一致）。未触发任何
+        价位时，回退到期收盘价判定。止损/止盈缺失（旧数据或非突破确认信号）时完全沿用
+        收盘价口径，保证历史统计与校准数据平滑过渡。
+        '''
         items = self._pending.get(symbol)
-        if not items or not closes:
+        if not items or not bars:
             return
-        keys = sorted(closes)
-        latest_key = keys[-1] if keys else 0
+        keys = sorted(bars)
         remaining = []
+        period = int(period_ms)
         for item in items:
             due = item.get('due_bar_time')
             if not due:
                 remaining.append(item)
                 continue
             target = int(due)
-            close = closes.get(target)
+            bar = bars.get(target)
             settle_open = target
-            if close is None:
+            if bar is None:
                 later = [key for key in keys if key >= target]
                 if later:
                     settle_open = later[0]
-                    close = closes[settle_open]
-            if close is None:
+                    bar = bars[settle_open]
+            if bar is None:
                 remaining.append(item)
                 continue
             direction = str(item.get('direction'))
             entry = float(item.get('price') or 0.0)
-            hit = close > entry if direction == 'long' else close < entry if direction == 'short' else False
+            stop = float(item.get('stop_loss') or 0.0)
+            take = float(item.get('take_profit') or 0.0)
+            bar_time = int(item.get('bar_time') or 0)
+            outcome_price = float(bar['close'])
+            hit = False
+            path_resolved = False
+            if entry > 0 and stop > 0 and take > 0 and bar_time > 0:
+                held = [key for key in keys if bar_time < key <= target]
+                for key in held:
+                    hb = bars[key]
+                    high = float(hb['high'])
+                    low = float(hb['low'])
+                    if direction == 'long':
+                        if low <= stop:
+                            hit = False
+                            path_resolved = True
+                            outcome_price = stop
+                            break
+                        if high >= take:
+                            hit = True
+                            path_resolved = True
+                            outcome_price = take
+                            break
+                    elif direction == 'short':
+                        if high >= stop:
+                            hit = False
+                            path_resolved = True
+                            outcome_price = stop
+                            break
+                        if low <= take:
+                            hit = True
+                            path_resolved = True
+                            outcome_price = take
+                            break
+            if not path_resolved:
+                close = float(bar['close'])
+                hit = close > entry if direction == 'long' else close < entry if direction == 'short' else False
+                outcome_price = close
             late = settle_open - target
-            outcome = 'void' if late > _SETTLE_MAX_LATE_BARS * int(period_ms) else 'hit' if hit else 'miss'
+            outcome = 'void' if late > _SETTLE_MAX_LATE_BARS * period else 'hit' if hit else 'miss'
             effective = 0
             if outcome == 'hit' and entry > 0:
-                effective = 1 if abs(close / entry - 1.0) * 100 >= _effective_threshold_pct(item) else 0
+                effective = 1 if abs(outcome_price / entry - 1.0) * 100 >= _effective_threshold_pct(item) else 0
             if self.store is not None and item.get('id') is not None:
                 try:
-                    self.store.settle_aitrade_event(int(item['id']), outcome, close, effective)
+                    self.store.settle_aitrade_event(int(item['id']), outcome, outcome_price, effective)
                 except Exception as exc:
                     self.error_occurred.emit(f'{symbol}: 预判结算写入失败 {exc}')
                     remaining.append(item)
@@ -841,17 +899,33 @@ class AitradeWorker(QThread):
                                         state.raw[self.timeframe][int(candle['ts'])] = candle
                                         reference = float(candle['close'])
                                 state.last_incremental = cycle
+                                # 非 5m 主周期时，经验分布预测依赖 raw5m；增量分支同步刷新 5m，
+                                # 避免等下一次全量（最长 _FULL_REFRESH_SECONDS=60s）才更新预测
+                                # 区间、上涨概率与临近位触及概率。节流 15s，5m K 线 5 分钟才收盘。
+                                if self.timeframe != '5m' and state.raw5m and cycle - state.last_5m_incremental >= _5M_INCREMENTAL_MIN_SECONDS:
+                                    try:
+                                        newest5 = max(state.raw5m)
+                                        candles5 = client.candles_since(symbol, '5m', max(0, newest5 - 1), 300)
+                                        for candle in candles5:
+                                            if _valid_candle(candle):
+                                                state.raw5m[int(candle['ts'])] = candle
+                                        state.raw5m = dict(sorted(state.raw5m.items())[-_FORECAST_CACHE_BARS:])
+                                    except Exception:
+                                        pass
+                                    state.last_5m_incremental = cycle
                         frames = {}
                         analysis_frames = {}
                         closed_closes = {}
+                        closed_bars = {}
                         for item in timeframes:
                             items = sorted(state.raw[item].items())[-_MAX_BARS:]
                             state.raw[item] = dict(items)
                             frames[item] = candles_to_frame([candle for _, candle in items], AITRADE_TIMEFRAMES[item])
-                            closed = _closed_candles(items)
+                            closed = _closed_candles(items, AITRADE_TIMEFRAMES[item] * 1000, now_ms())
                             analysis_frames[item] = candles_to_frame(closed, AITRADE_TIMEFRAMES[item])
                             if item == self.timeframe:
                                 closed_closes = {int(candle['ts']) * 1000: float(candle['close']) for candle in closed}
+                                closed_bars = {int(candle['ts']) * 1000: {'high': float(candle['high']), 'low': float(candle['low']), 'close': float(candle['close'])} for candle in closed}
                         prediction = analyze(symbol, analysis_frames, self.timeframe)
                         if prediction is None:
                             errors.append(f'{symbol}: 已收盘 K 线不足')
@@ -892,7 +966,7 @@ class AitradeWorker(QThread):
                             projection_frame = analysis_frames.get('5m')
                         else:
                             items5 = sorted(state.raw5m.items())[-_FORECAST_CACHE_BARS:]
-                            closed5 = _closed_candles(items5)
+                            closed5 = _closed_candles(items5, AITRADE_TIMEFRAMES['5m'] * 1000, now_ms())
                             if len(closed5) >= 60:
                                 projection_frame = candles_to_frame(closed5, AITRADE_TIMEFRAMES['5m'])
                         projections = {}
@@ -939,7 +1013,7 @@ class AitradeWorker(QThread):
                             volatility_view = {'_meta': {'status': 'insufficient', 'note': 'K 线不足，暂不估计波动', 'samples': 0, 'condition': ''}}
                         results[symbol] = {'frames': frames, 'prediction': prediction, 'last_price': live_price, 'projections': projections, 'volatility_outlook': volatility_view, 'proximity': proximity, 'model_health': model_health, 'tick': public_tick, 'stream': {'enabled': self.stream is not None, 'fresh': stream_fresh}, 'latency': latency, 'signal_bar_time': int(prediction.bar_time), 'last_bar_time': last_bar_time, 'received_at': now_ms(), 'volatility': {'window_minutes': window_minutes, 'threshold_pct': threshold_pct, 'adaptive': adaptive, 'sound': sound, 'current_move': current_move}, 'channel_summary': self._channel_summary(analysis_frames.get(self.timeframe))}
                         self._record_prediction(symbol, prediction, period_ms)
-                        self._settle(symbol, closed_closes, period_ms)
+                        self._settle(symbol, closed_bars, period_ms)
                         self._record_forecast(state, symbol, projections, forecast_items)
                         self._settle_forecasts(symbol, forecast_items)
                         confirmed = prediction.direction != Direction.NEUTRAL and not getattr(prediction, 'tentative', False)

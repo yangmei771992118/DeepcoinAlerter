@@ -215,10 +215,11 @@ class BacktestEngine:
             from app.analysis.indicators import atr
             atr_series = atr(visible['15m'], 14).dropna()
             atr_at_signal = float(atr_series.iloc[-1]) if not atr_series.empty else 0.0
-            if not atr_at_signal <= 0:
+            if atr_at_signal <= 0:
+                # ATR 无效（数据不足或异常）时放弃本次信号；ATR 正常则保留 pending，
+                # 下一根 K 线开盘成交，符合"信号在K线收盘时生成"的回测假设。
+                pending = None
                 continue
-            pending = None
-            continue
         result.final_equity = balance
         if opened is not None and len(base) > 0:
             last = base.iloc[-1]
