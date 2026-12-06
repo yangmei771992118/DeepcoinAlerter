@@ -14,6 +14,8 @@ class RiskLimits:
 class RiskManager:
     '''所有开模拟仓请求必须先经过这里的同步检查。'''
 
+    _MARKET_UNHEALTHY_REASON = '行情连接异常，禁止新开仓'
+
     def __init__(self, limits: 'RiskLimits | None'=None) -> 'None':
         self.limits = limits or RiskLimits()
 
@@ -47,7 +49,7 @@ class RiskManager:
 
     def reset_kill_switch(self, state: 'RiskState') -> 'RiskState':
         state.kill_switch = False
-        state.reduce_only = state.realized_pnl <= -state.starting_equity * self.limits.max_daily_loss
+        state.reduce_only = state.realized_pnl <= -abs(state.starting_equity) * self.limits.max_daily_loss
         state.open_disabled = state.reduce_only
         if state.reduce_only:
             state.reason = '每日亏损限制仍生效'
@@ -58,11 +60,19 @@ class RiskManager:
     def set_market_health(self, state: 'RiskState', healthy: 'bool') -> 'RiskState':
         if not healthy:
             state.open_disabled = True
-            state.reason = '行情连接异常，禁止新开仓'
+            # 不覆盖更重要的限制原因（每日亏损 / 一键停止），仅在无原因或已是行情原因时标注
+            if not state.reason or state.reason == self._MARKET_UNHEALTHY_REASON:
+                state.reason = self._MARKET_UNHEALTHY_REASON
             return state
-        if not state.kill_switch and not state.reduce_only:
-            state.open_disabled = False
-            state.reason = ''
+        # 行情恢复：仍有其它限制时还原对应原因，不保留过期的行情原因
+        if state.kill_switch or state.reduce_only:
+            if state.reason == self._MARKET_UNHEALTHY_REASON:
+                if state.reduce_only:
+                    state.reason = '每日亏损限制仍生效'
+                # kill_switch 原因由 activate_kill_switch 设定，未被覆盖则保留
+            return state
+        state.open_disabled = False
+        state.reason = ''
         return state
 
     def position_size(self, equity: 'float', entry_price: 'float', stop_price: 'float', leverage: 'float') -> 'float':
