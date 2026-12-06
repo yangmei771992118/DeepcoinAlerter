@@ -511,16 +511,19 @@ class AitradeWidget(QWidget):
         self.snap_check.setChecked(True)
         self.snap_check.setToolTip('画线和拖动时自动吸附到最近 K 线的时间与开高低收')
         self.snap_check.toggled.connect(self.chart.set_snap_enabled)
+        self.snap_check.toggled.connect(lambda _: self._sync_popup_chart())
         draw_bar.addWidget(self.snap_check)
         self.hide_check = QCheckBox('隐藏划线')
         self.hide_check.setToolTip('临时隐藏全部划线，不影响保存（快捷键 Ctrl+H）')
         self.hide_check.toggled.connect(self._toggle_drawings_visible)
+        self.hide_check.toggled.connect(lambda _: self._sync_popup_chart())
         draw_bar.addWidget(self.hide_check)
         self.channel_check = QCheckBox('ATR通道')
         self.channel_check.setChecked(bool(channels_enabled))
         self.channel_check.setToolTip('显示激进/保守/大级别三档 ATR 通道；关闭后图上隐藏，同时暂停通道共振警报')
         self.channel_check.toggled.connect(self.chart.set_channels_enabled)
         self.channel_check.toggled.connect(self.channels_enabled_changed.emit)
+        self.channel_check.toggled.connect(lambda _: self._sync_popup_chart())
         if not channels_enabled:
             self.chart.set_channels_enabled(False)
         draw_bar.addWidget(self.channel_check)
@@ -575,8 +578,10 @@ class AitradeWidget(QWidget):
         self.detail_tabs = QTabWidget()
         self.advice_view = QTextEdit()
         self.advice_view.setReadOnly(True)
+        self.advice_view.setPlaceholderText('连接并产生预判后，操作建议与风险提示将显示在此。')
         self.reasons_view = QTextEdit()
         self.reasons_view.setReadOnly(True)
+        self.reasons_view.setPlaceholderText('连接并产生预判后，预判依据与得分将显示在此。')
         self.signal_log = QListWidget()
         self.detail_tabs.addTab(self.advice_view, '操作建议')
         self.detail_tabs.addTab(self.reasons_view, '预判依据')
@@ -1130,8 +1135,14 @@ class AitradeWidget(QWidget):
             self._chart_popup.activateWindow()
             return
         self._chart_popup = ChartPopupWindow(self)
+        # 放大窗口的状态切换交由主图统一处理，保证状态单一来源
+        self._chart_popup.channel_toggled.connect(lambda on: self.channel_check.setChecked(on))
+        self._chart_popup.snap_toggled.connect(lambda on: self.snap_check.setChecked(on))
+        self._chart_popup.drawings_hidden_toggled.connect(lambda hidden: self.hide_check.setChecked(hidden))
         self._chart_popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._chart_popup.destroyed.connect(self._on_popup_destroyed)
+        # 打开即同步主图当前状态（不依赖行情数据是否已渲染）
+        self._chart_popup.sync_state(self.chart._channels_enabled, self.chart._snap_enabled, self.hide_check.isChecked())
         self._chart_popup.showMaximized()
         self._sync_popup_chart()
 
@@ -1140,12 +1151,15 @@ class AitradeWidget(QWidget):
 
     def _sync_popup_chart(self) -> 'None':
         popup = self._chart_popup
-        if popup is None or not popup.isVisible():
+        # 仅以引用是否存在判断：popup 销毁时 _on_popup_destroyed 会把引用置 None。
+        # 不依赖 isVisible()，避免在离屏/最小化等状态下误跳过同步。
+        if popup is None:
             return
+        # 状态同步不依赖行情数据，先执行；数据仅在已渲染时刷新图表
+        popup.sync_state(self.chart._channels_enabled, self.chart._snap_enabled, self.hide_check.isChecked())
         args = self.chart._last_render
         if not args:
             return
-        popup.chart.set_channels_enabled(self.chart._channels_enabled)
         popup.chart.update_market(*args)
 
     def _render(self, symbol: 'str') -> 'None':

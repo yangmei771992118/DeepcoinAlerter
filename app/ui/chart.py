@@ -6,7 +6,7 @@ import pandas as pd
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPicture
-from PySide6.QtWidgets import QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 from pyqtgraph import GraphicsObject
 from app.analysis.atr_channels import compute_channels, levels_from_params, normalize_params
 from app.analysis.indicators import atr, ema
@@ -80,22 +80,44 @@ class CandlestickItem(GraphicsObject):
         self.frame = frame
         self.seconds_per_bar = seconds_per_bar
         self.picture = QPicture()
-        self._generate()
+        self._last_px_bucket = None
+        # 先按主图默认密度生成一版；paint 时会根据实际像素宽度自适应重绘
+        self._generate(12.0)
 
-    def _generate(self) -> 'None':
+    @staticmethod
+    def _bar_style(px_per_bar: 'float') -> 'tuple[float, float, float]':
+        '''根据每根 K 线的像素宽度返回 (实体占比, 边框像素, 影线像素)。
+
+        K 线越少越宽（放大查看 / 滚轮放大）时实体收窄、线条变细，避免粗笨；
+        K 线密集（主图默认）时保持偏宽，保证可辨识度。'''
+        px = max(float(px_per_bar), 1.0)
+        t = min(1.0, max(0.0, (px - 4.0) / 28.0))  # 4px→0（密集），32px→1（放大）
+        body_ratio = 0.70 - 0.28 * t              # 0.70 → 0.42
+        edge_w = max(0.5, 1.4 - 0.9 * t)          # 1.4 → 0.5
+        wick_w = max(0.3, 1.0 - 0.6 * t)          # 1.0 → 0.4
+        return body_ratio, edge_w, wick_w
+
+    def _generate(self, px_per_bar: 'float' = 12.0) -> 'None':
+        body_ratio, edge_w, wick_w = self._bar_style(px_per_bar)
         self.picture = QPicture()
         painter = QPainter(self.picture)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        width = self.seconds_per_bar * 0.68
+        width = self.seconds_per_bar * body_ratio
         for row in self.frame.itertuples(index=False):
             timestamp = float(row.open_time) / 1000
             up = row.close >= row.open
-            color = QColor(_UP_COLOR) if up else QColor(_DOWN_COLOR)
-            border = QColor(_UP_BORDER) if up else QColor(_DOWN_BORDER)
-            painter.setPen(pg.mkPen(color, width=1))
+            body = QColor(_UP_COLOR) if up else QColor(_DOWN_COLOR)
+            edge = QColor(_UP_BORDER) if up else QColor(_DOWN_BORDER)
+            # 影线：深色细笔，cosmetic 保证线宽不随视图缩放变粗
+            wick_pen = pg.mkPen(edge, width=wick_w)
+            wick_pen.setCosmetic(True)
+            painter.setPen(wick_pen)
             painter.drawLine(QPointF(timestamp, float(row.low)), QPointF(timestamp, float(row.high)))
-            painter.setPen(pg.mkPen(border, width=1))
-            painter.setBrush(pg.mkBrush(color))
+            # 实体：深色边框 + 实心填充，传统看盘观感
+            edge_pen = pg.mkPen(edge, width=edge_w)
+            edge_pen.setCosmetic(True)
+            painter.setPen(edge_pen)
+            painter.setBrush(pg.mkBrush(body))
             top = max(float(row.open), float(row.close))
             bottom = min(float(row.open), float(row.close))
             minimum = max((float(row.high) - float(row.low)) * 0.08, float(row.close) * 1e-7, 1e-9)
@@ -105,6 +127,16 @@ class CandlestickItem(GraphicsObject):
         painter.end()
 
     def paint(self, painter, *args) -> 'None':
+        # 按当前每根 K 线的像素宽度自适应粗细：视图缩放/平移导致像素宽度变化时才重绘缓存
+        try:
+            m11 = painter.worldTransform().m11()
+        except Exception:
+            m11 = 0.0
+        px = abs(self.seconds_per_bar * m11) if m11 else 0.0
+        bucket = round(px)
+        if bucket != self._last_px_bucket:
+            self._last_px_bucket = bucket
+            self._generate(px if px > 0 else 12.0)
         self.picture.play(painter)
 
     def boundingRect(self):
@@ -969,10 +1001,14 @@ class MarketChart(pg.GraphicsLayoutWidget):
                 pass
         if was_active:
             try:
-                self.price_plot.enableAutoRange(axis='xy', enable=True)
-                self.volume_plot.enableAutoRange(axis='xy', enable=True)
-                self.price_plot.autoRange(padding=0.02)
-                self.volume_plot.autoRange(padding=0.04)
+                # 仅当用户未手动缩放/平移过时才恢复自动跟随；
+                # 若用户已调整视图（_manual_view=True），悬停结束不得把视图复位，
+                # 否则会出现“放大后还没看明白就被拉回”的问题。复位请点“复位视图”按钮。
+                if not self._manual_view:
+                    self.price_plot.enableAutoRange(axis='xy', enable=True)
+                    self.volume_plot.enableAutoRange(axis='xy', enable=True)
+                    self.price_plot.autoRange(padding=0.02)
+                    self.volume_plot.autoRange(padding=0.04)
             except RuntimeError:
                 pass
         if hasattr(self, '_overlay'):
@@ -1033,26 +1069,108 @@ class MarketChart(pg.GraphicsLayoutWidget):
 
 
 class ChartPopupWindow(QWidget):
-    '''独立最大化的 K 线查看窗口，数据由主图实时同步（复用主图的 _last_render 缓存）。'''
+    '''独立最大化的 K 线查看窗口，数据由主图实时同步（复用主图的 _last_render 缓存）。
+
+    工具栏状态（ATR 通道 / 吸附 / 隐藏划线）以主图为单一来源：用户在此切换会
+    发射信号，主图收到后切换自身状态，再通过 sync_state 同步回本窗口，避免双源。
+    画线工具仅作用于本窗口（临时查看，不写入主图存储）。
+    '''
+
+    channel_toggled = Signal(bool)
+    snap_toggled = Signal(bool)
+    drawings_hidden_toggled = Signal(bool)
 
     def __init__(self, parent=None) -> 'None':
         super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle('K线走势 · 放大查看 - 爱交易行情预判')
         self.resize(1280, 800)
+        self._draw_buttons: 'dict[str, QPushButton]' = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+
         bar = QHBoxLayout()
+        bar.setContentsMargins(6, 4, 6, 4)
+        draw_title = QLabel('划线')
+        draw_title.setObjectName('muted')
+        bar.addWidget(draw_title)
+        for mode, text, tip in (
+            ('trend', '趋势线', '按住左键拖动，画出两点连线'),
+            ('horizontal', '水平线', '在图表上单击，放置一条水平线'),
+            ('rect', '矩形', '按住左键拖动，框出区间'),
+        ):
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setToolTip(tip)
+            button.clicked.connect(lambda checked, current=mode: self._toggle_draw_mode(current, checked))
+            self._draw_buttons[mode] = button
+            bar.addWidget(button)
+        clear_btn = QPushButton('清除本图')
+        clear_btn.setToolTip('删除本窗口的全部划线（不影响主图保存的划线）')
+        clear_btn.clicked.connect(self._clear_drawings)
+        bar.addWidget(clear_btn)
         self.reset_view_button = QPushButton('复位视图')
         self.reset_view_button.setToolTip('放大或拖动过图表后，点这里恢复自动缩放并跟随最新行情')
         self.reset_view_button.clicked.connect(self._on_reset_view)
         bar.addWidget(self.reset_view_button)
+        self.snap_check = QCheckBox('吸附K线')
+        self.snap_check.setChecked(True)
+        self.snap_check.setToolTip('画线和拖动时自动吸附到最近 K 线的时间与开高低收')
+        self.snap_check.toggled.connect(self._on_snap_toggled)
+        bar.addWidget(self.snap_check)
+        self.hide_check = QCheckBox('隐藏划线')
+        self.hide_check.setToolTip('临时隐藏全部划线')
+        self.hide_check.toggled.connect(self._on_hide_toggled)
+        bar.addWidget(self.hide_check)
+        self.channel_check = QCheckBox('ATR通道')
+        self.channel_check.setToolTip('显示激进/保守/大级别三档 ATR 通道')
+        self.channel_check.toggled.connect(self._on_channel_toggled)
+        bar.addWidget(self.channel_check)
         bar.addStretch(1)
-        hint = QLabel('滚轮缩放 · 拖拽平移 · 双击或点“放大查看”弹出本窗口 · 关闭返回主界面')
+        hint = QLabel('滚轮缩放 · 拖拽平移 · 关闭返回主界面')
         hint.setObjectName('muted')
         bar.addWidget(hint)
         layout.addLayout(bar)
+
         self.chart = MarketChart()
         layout.addWidget(self.chart)
 
+    # ---------- 画线（仅本窗口临时生效） ----------
+    def _toggle_draw_mode(self, mode: 'str', checked: 'bool') -> 'None':
+        for key, button in self._draw_buttons.items():
+            if key != mode:
+                button.setChecked(False)
+        if checked and self.hide_check.isChecked():
+            self.hide_check.setChecked(False)
+        self.chart.set_draw_mode(mode if checked else None)
+
+    def _clear_drawings(self) -> 'None':
+        self.chart.set_drawings([])
+
     def _on_reset_view(self) -> 'None':
         self.chart.reset_view()
+
+    # ---------- 状态切换：发射信号交由主图决定，避免状态双源 ----------
+    def _on_channel_toggled(self, checked: 'bool') -> 'None':
+        self.channel_toggled.emit(checked)
+
+    def _on_snap_toggled(self, checked: 'bool') -> 'None':
+        self.snap_toggled.emit(checked)
+
+    def _on_hide_toggled(self, checked: 'bool') -> 'None':
+        self.drawings_hidden_toggled.emit(checked)
+
+    def sync_state(self, channels_enabled: 'bool', snap_enabled: 'bool', drawings_hidden: 'bool') -> 'None':
+        '''主图状态变化后同步本窗口复选框（静默，不发射信号，避免循环）。'''
+        for check, value in (
+            (self.channel_check, channels_enabled),
+            (self.snap_check, snap_enabled),
+            (self.hide_check, drawings_hidden),
+        ):
+            if check.isChecked() != bool(value):
+                check.blockSignals(True)
+                check.setChecked(bool(value))
+                check.blockSignals(False)
+        self.chart.set_channels_enabled(channels_enabled)
+        self.chart.set_snap_enabled(snap_enabled)
+        self.chart.set_drawings_visible(not drawings_hidden)
