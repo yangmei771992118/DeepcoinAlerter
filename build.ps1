@@ -23,6 +23,8 @@ if (-not (Test-Path $iscc)) {
     $iscc = $isccCommand.Source
 }
 
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 & $py -m PyInstaller --noconfirm --clean --windowed --name DeepcoinAlerter `
     --add-data "assets/app_icon.svg;assets" `
     --add-data "assets/alert.wav;assets" `
@@ -31,8 +33,10 @@ if (-not (Test-Path $iscc)) {
     --exclude-module unittest --exclude-module tkinter --exclude-module lib2to3 `
     --exclude-module setuptools --exclude-module PySide6.QtQml --exclude-module PySide6.QtQuick `
     --exclude-module PySide6.QtQuickWidgets --exclude-module PySide6.QtPdf `
-    main.py
-if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+    main.py 2>&1
+$pyiExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($pyiExit -ne 0) { throw "PyInstaller failed" }
 
 Remove-Item "dist\DeepcoinAlerter\_internal\PySide6\translations" -Recurse -Force -ErrorAction SilentlyContinue
 $unusedQt = @('Qt6Pdf.dll', 'Qt6Qml.dll', 'Qt6QmlMeta.dll', 'Qt6QmlModels.dll', 'Qt6QmlWorkerScript.dll', 'Qt6Quick.dll')
@@ -42,8 +46,12 @@ foreach ($name in $unusedQt) {
 }
 Remove-Item "dist\DeepcoinAlerter\_internal\PySide6\plugins\imageformats\qpdf.dll" -Force -ErrorAction SilentlyContinue
 
-& $iscc "install.iss" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& $iscc "install.iss" 2>&1 | Out-Null
+$isccExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($isccExit -ne 0) { throw "Inno Setup failed" }
 
 $installer = Join-Path $PSScriptRoot "installer\DeepcoinAlerter-Setup-$version.exe"
 if (-not (Test-Path $installer)) { throw "安装包未生成：$installer" }
