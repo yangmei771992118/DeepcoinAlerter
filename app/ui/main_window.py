@@ -3,8 +3,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 import json
 import pandas as pd
-from PySide6.QtCore import QProcess, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QIcon
+from PySide6.QtCore import QProcess, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QScrollArea, QSpinBox, QSplitter, QSystemTrayIcon, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 from app import __version__
 from app.analysis.atr_channels import normalize_params
@@ -17,7 +17,7 @@ from app.integration import autostart
 from app.integration.aitrade_client import DEFAULT_SYMBOLS
 from app.integration.aitrade_stream import AitradeStreamWorker
 from app.integration.market_context import DEFAULT_CALENDAR_URL, DEFAULT_GATE_BASE, MarketContextWorker, normalize_news_setting
-from app.integration.updater import DEFAULT_UPDATE_SOURCE, UpdateWorker
+from app.integration.updater import DEFAULT_UPDATE_SOURCE, UpdateWorker, releases_page_url
 from app.integration.worker import AitradeWorker
 from app.paper.broker import PaperBroker, PaperTradingError
 from app.ui.aitrade_widget import AitradeWidget
@@ -1022,10 +1022,46 @@ class MainWindow(QMainWindow):
         if answer == QMessageBox.StandardButton.Yes:
             self._install_update(path)
 
+    @staticmethod
+    def _friendly_update_error(message: 'str') -> 'str':
+        text = str(message or '')
+        lower = text.lower()
+        is_network = (
+            '网络请求失败' in text
+            or '连接' in text
+            or 'server disconnected' in lower
+            or 'timed out' in lower
+            or 'timeout' in lower
+            or 'connection' in lower
+            or 'reset by peer' in lower
+            or 'eof' in lower
+        )
+        if is_network:
+            return ('检查更新失败：无法访问 GitHub 更新源，通常是网络不稳定导致。\n\n'
+                    '你可以：\n'
+                    '· 点「重试」再试一次\n'
+                    '· 若使用代理/VPN，请确认它已开启且能访问 GitHub\n'
+                    '· 点「前往 GitHub 下载」手动获取最新安装包')
+        return text
+
     def _update_failed(self, message: 'str') -> 'None':
-        self.update_status_label.setText(f'更新失败：{message}')
+        self.update_status_label.setText('检查更新失败，请重试或手动下载')
         if self._update_manual:
-            QMessageBox.warning(self, '检查更新', message)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle('检查更新')
+            box.setText(self._friendly_update_error(message))
+            retry_btn = box.addButton('重试', QMessageBox.ButtonRole.AcceptRole)
+            source = self.update_url_edit.text().strip() or (self.store.get_setting('update_url') or '').strip() or DEFAULT_UPDATE_SOURCE
+            page_url = releases_page_url(source)
+            manual_btn = box.addButton('前往 GitHub 下载', QMessageBox.ButtonRole.ActionRole) if page_url else None
+            box.addButton('关闭', QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is retry_btn:
+                self._check_update(True)
+            elif clicked is manual_btn and page_url:
+                QDesktopServices.openUrl(QUrl(page_url))
 
     def _install_update(self, path: 'str') -> 'None':
         if not Path(path).is_file():

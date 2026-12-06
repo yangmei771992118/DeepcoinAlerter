@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -20,6 +21,29 @@ from PySide6.QtCore import QThread, Signal
 
 # 默认更新源：填 GitHub 仓库（owner/repo）后，所有安装包无需手动配置即可检查更新。
 DEFAULT_UPDATE_SOURCE = 'yangmei771992118/DeepcoinAlerter'
+
+
+def releases_page_url(source: 'str') -> 'str':
+    '''根据更新源推导 GitHub Releases 页面地址；非 GitHub 源返回空串。'''
+    repository = _github_repo(str(source or '').strip())
+    if repository is None:
+        return ''
+    owner, name = repository
+    return f'https://github.com/{owner}/{name}/releases'
+
+
+def _request_with_retry(method: 'str', url: 'str', *, retries: 'int' = 3, base_delay: 'float' = 1.5, **kwargs):
+    '''对连接/超时类错误重试；HTTP 状态码错误（4xx/5xx）不重试，直接返回 response 交给调用方判断。'''
+    last_exc: 'httpx.RequestError | None' = None
+    for attempt in range(retries):
+        try:
+            return httpx.request(method, url, **kwargs)
+        except httpx.RequestError as exc:
+            last_exc = exc
+            if attempt < retries - 1:
+                time.sleep(base_delay * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 class UpdateError(RuntimeError):
@@ -78,7 +102,8 @@ def _github_repo(source: 'str') -> 'tuple[str, str] | None':
 def _github_release(source: 'tuple[str, str]') -> 'dict':
     '''读取 GitHub 最新 Release，取其中的 .exe 安装包作为更新源。'''
     owner, repo = source
-    response = httpx.get(
+    response = _request_with_retry(
+        'GET',
         f'https://api.github.com/repos/{owner}/{repo}/releases/latest',
         timeout=12.0,
         follow_redirects=True,
@@ -109,7 +134,7 @@ def _read_manifest(source: 'str') -> 'dict':
     if repository is not None:
         return _github_release(repository)
     if text.startswith('http://') or text.startswith('https://'):
-        response = httpx.get(text, timeout=12.0, follow_redirects=True)
+        response = _request_with_retry('GET', text, timeout=12.0, follow_redirects=True)
         response.raise_for_status()
         raw = response.text
     else:
@@ -137,19 +162,31 @@ def _download(url: 'str', target: 'Path', progress) -> 'None':
         progress(100, size, size)
         return
     temporary = target.with_suffix(target.suffix + '.part')
-    with httpx.stream('GET', url, timeout=60.0, follow_redirects=True) as response:
-        response.raise_for_status()
-        total = int(response.headers.get('content-length') or 0)
-        received = 0
-        with temporary.open('wb') as handle:
-            for chunk in response.iter_bytes(65536):
-                if not chunk:
-                    continue
-                handle.write(chunk)
-                received += len(chunk)
-                if total > 0:
-                    progress(min(100, int(received * 100 / total)), received, total)
-    temporary.replace(target)
+    last_exc: 'Exception | None' = None
+    for attempt in range(3):
+        try:
+            with httpx.stream('GET', url, timeout=60.0, follow_redirects=True) as response:
+                response.raise_for_status()
+                total = int(response.headers.get('content-length') or 0)
+                received = 0
+                with temporary.open('wb') as handle:
+                    for chunk in response.iter_bytes(65536):
+                        if not chunk:
+                            continue
+                        handle.write(chunk)
+                        received += len(chunk)
+                        if total > 0:
+                            progress(min(100, int(received * 100 / total)), received, total)
+            temporary.replace(target)
+            return
+        except httpx.RequestError as exc:
+            last_exc = exc
+            if temporary.exists():
+                temporary.unlink(missing_ok=True)
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _sha256(path: 'Path') -> 'str':
