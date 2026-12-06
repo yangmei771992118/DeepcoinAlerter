@@ -13,7 +13,7 @@ from app.ui.main_window import MainWindow
 from app.ui.style import APP_QSS
 
 def resource_path(relative: 'str') -> 'Path':
-    base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
+    base = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
     return base / relative
 
 def configure_logging(data_dir: 'Path') -> 'None':

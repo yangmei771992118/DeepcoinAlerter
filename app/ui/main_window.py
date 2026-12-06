@@ -38,13 +38,26 @@ class ChartPopupWindow(QWidget):
     '''独立最大化的 K 线查看窗口，数据由主窗口实时同步。'''
 
     def __init__(self, parent=None) -> 'None':
-        super().__init__(parent)
+        super().__init__(parent, Qt.Window)
         self.setWindowTitle('K线走势 · 放大查看 - 爱交易行情预判')
         self.resize(1280, 800)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
+        self.reset_view_button = QPushButton('复位视图')
+        self.reset_view_button.setToolTip('放大或拖动过图表后，点这里恢复自动缩放并跟随最新行情')
+        self.reset_view_button.clicked.connect(self._on_reset_view)
+        bar.addWidget(self.reset_view_button)
+        bar.addStretch(1)
+        hint = QLabel('滚轮缩放 · 拖拽平移 · 复位视图恢复全量')
+        hint.setObjectName('muted')
+        bar.addWidget(hint)
+        layout.addLayout(bar)
         self.chart = MarketChart()
         layout.addWidget(self.chart)
+
+    def _on_reset_view(self) -> 'None':
+        self.chart.reset_view()
 
 
 HELP_TEXT = '''一、快速开始

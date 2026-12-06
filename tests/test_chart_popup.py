@@ -4,7 +4,8 @@ import unittest
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import pandas as pd
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QWidget
 
 from app.ui.chart import MarketChart
 from app.ui.main_window import ChartPopupWindow
@@ -63,6 +64,43 @@ class ChartPopupTests(unittest.TestCase):
             self.assertEqual(len(popup.chart._last_render[0]), len(main._last_render[0]))
         finally:
             popup.close()
+
+    def test_reset_view_button_restores_auto_range(self):
+        popup = ChartPopupWindow()
+        try:
+            popup.show()
+            popup.chart.update_market(_frame(), 300)
+            QApplication.processEvents()
+            # 模拟用户已手动缩放/平移过
+            popup.chart._manual_view = True
+            self.assertTrue(popup.chart._manual_view)
+            # 点击放大窗口里的「复位视图」按钮
+            popup.reset_view_button.click()
+            QApplication.processEvents()
+            self.assertFalse(popup.chart._manual_view)
+        finally:
+            popup.close()
+
+    def test_resource_path_resolves_inside_project_dir(self):
+        from main import resource_path
+        icon = resource_path('assets/app_icon.svg')
+        self.assertTrue(icon.exists(), f"图标未找到: {icon}")
+        # 修复前 parent.parent 会错误解析到项目上一级（桌面根）
+        self.assertIn('爱交易行情预判', str(icon))
+
+    def test_popup_is_top_level_window_with_parent(self):
+        # 主窗口真实调用路径是 ChartPopupWindow(self) 带 parent；必须仍是独立顶层窗口
+        parent = QWidget()
+        popup = ChartPopupWindow(parent)
+        try:
+            popup.showMaximized()
+            QApplication.processEvents()
+            self.assertTrue(popup.isWindow(), "带 parent 也必须是顶层窗口（否则 showMaximized 不会弹出独立窗口）")
+            self.assertEqual(popup.windowType(), Qt.Window)
+            self.assertTrue(popup.isMaximized())
+        finally:
+            popup.close()
+            parent.close()
 
 
 if __name__ == '__main__':
