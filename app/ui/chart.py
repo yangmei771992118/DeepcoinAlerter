@@ -44,16 +44,34 @@ def _segment_distance(point: 'QPointF', start: 'QPointF', end: 'QPointF') -> 'fl
     return math.hypot(point.x() - (start.x() + t * dx), point.y() - (start.y() + t * dy))
 
 
+# Unix 秒级时间戳的合法显示区间（年 2000 ~ 年 2100）。
+_TS_MIN = 946684800.0   # 兼容历史回测数据
+_TS_MAX = 4102444800.0  # 覆盖预测锥等近未来投影
+
+
+def _format_ts(value, fmt: str) -> str:
+    '''把 Unix 秒级时间戳格式化为本地时间字符串；越界/非法值返回空串。
+
+    Windows 下 datetime.fromtimestamp 对超出平台合法范围的值会抛
+    OSError [Errno 22]（例如毫秒未转秒、空帧生成的越界 tick、联动轴
+    异常范围）。在 paintEvent / 悬停里抛出会打断整个绘制流程并弹错误框，
+    这里统一降级为空标签，保证图表不崩。合法时间戳行为不变。'''
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return ''
+    if not math.isfinite(v) or v < _TS_MIN or v > _TS_MAX:
+        return ''
+    try:
+        return datetime.fromtimestamp(v, UTC).astimezone().strftime(fmt)
+    except (OSError, ValueError, OverflowError):
+        return ''
+
+
 class TimeAxis(pg.AxisItem):
     def tickStrings(self, values, scale, spacing):
-        result = []
-        for value in values:
-            if not math.isfinite(value):
-                result.append('')
-                continue
-            dt = datetime.fromtimestamp(value, UTC).astimezone()
-            result.append(dt.strftime('%m-%d\n%H:%M') if spacing > 20000 else dt.strftime('%H:%M'))
-        return result
+        fmt = '%m-%d\n%H:%M' if spacing > 20000 else '%H:%M'
+        return [_format_ts(v, fmt) for v in values]
 
 
 class CandlestickItem(GraphicsObject):
@@ -212,6 +230,7 @@ class MarketChart(pg.GraphicsLayoutWidget):
     drawing_created = Signal(str, dict)
     drawing_updated = Signal(int, dict)
     drawing_removed = Signal(int)
+    double_clicked = Signal()
 
     def __init__(self, parent=None) -> 'None':
         super().__init__(parent)
@@ -280,6 +299,11 @@ class MarketChart(pg.GraphicsLayoutWidget):
         self._channels_enabled = True
         self._channel_params = normalize_params()
         self._last_render: 'tuple | None' = None
+
+    def mouseDoubleClickEvent(self, event) -> 'None':
+        super().mouseDoubleClickEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
 
     @property
     def hover_state(self) -> 'dict | None':
@@ -903,7 +927,7 @@ class MarketChart(pg.GraphicsLayoutWidget):
     def _hover_row(self, index: 'int') -> 'dict':
         frame = self._hover_frame
         row = frame.iloc[index]
-        stamp = datetime.fromtimestamp(float(self._hover_times[index]), UTC).astimezone().strftime('%m-%d %H:%M')
+        stamp = _format_ts(self._hover_times[index], '%m-%d %H:%M')
         open_price = float(row['open'])
         high = float(row['high'])
         low = float(row['low'])

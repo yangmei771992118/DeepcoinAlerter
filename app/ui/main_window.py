@@ -33,6 +33,20 @@ from app.ui.paper_widget import PaperWidget
 from app.ui.sound import play_alert
 from app.ui.workers import BacktestWorker, MarketDataWorker
 
+
+class ChartPopupWindow(QWidget):
+    '''独立最大化的 K 线查看窗口，数据由主窗口实时同步。'''
+
+    def __init__(self, parent=None) -> 'None':
+        super().__init__(parent)
+        self.setWindowTitle('K线走势 · 放大查看 - 爱交易行情预判')
+        self.resize(1280, 800)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.chart = MarketChart()
+        layout.addWidget(self.chart)
+
+
 HELP_TEXT = '''一、快速开始
 1. 打开「实时分析」页，点“启动爱交易”按钮（或从开始菜单启动爱交易并登录）。
 2. 令牌为可选项：点“自动获取”会尝试从爱交易本地数据里提取；不填也能接收公共行情。若要手动抓：爱交易按 F12 → Network → 点一个 rest-api.aijiaoyi.xyz 请求 → 复制 URL 里 token= 后的值。
@@ -175,6 +189,7 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._closing = False
         self._shutdown_done = False
+        self._chart_popup = None
         self.setWindowTitle('爱交易行情预判')
         self.setMinimumSize(1180, 760)
         self.resize(1480, 920)
@@ -312,8 +327,22 @@ class MainWindow(QMainWindow):
             cards.addWidget(card, 0, index)
         layout.addLayout(cards)
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        chart_box = QWidget()
+        chart_layout = QVBoxLayout(chart_box)
+        chart_layout.setContentsMargins(0, 0, 0, 0)
+        chart_bar = QHBoxLayout()
+        self.popup_chart_btn = QPushButton('放大查看 ↗')
+        self.popup_chart_btn.clicked.connect(self._toggle_chart_popup)
+        chart_bar.addWidget(self.popup_chart_btn)
+        chart_bar.addStretch(1)
+        hint = QLabel('滚轮缩放 · 拖拽平移 · 双击图表放大')
+        hint.setObjectName('muted')
+        chart_bar.addWidget(hint)
+        chart_layout.addLayout(chart_bar)
         self.chart = MarketChart()
-        splitter.addWidget(self.chart)
+        self.chart.double_clicked.connect(self._toggle_chart_popup)
+        chart_layout.addWidget(self.chart)
+        splitter.addWidget(chart_box)
         right = QWidget()
         right_layout = QVBoxLayout(right)
         analysis_title = QLabel('当前分析')
@@ -1108,6 +1137,29 @@ class MainWindow(QMainWindow):
     def _selection_changed(self, *_args) -> 'None':
         self._update_live_view()
 
+    def _toggle_chart_popup(self) -> 'None':
+        if self._chart_popup is not None and self._chart_popup.isVisible():
+            self._chart_popup.raise_()
+            self._chart_popup.activateWindow()
+            return
+        self._chart_popup = ChartPopupWindow(self)
+        self._chart_popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._chart_popup.destroyed.connect(self._on_popup_destroyed)
+        self._chart_popup.showMaximized()
+        self._sync_popup_chart()
+
+    def _on_popup_destroyed(self, *_args) -> 'None':
+        self._chart_popup = None
+
+    def _sync_popup_chart(self) -> 'None':
+        popup = self._chart_popup
+        if popup is None or not popup.isVisible():
+            return
+        args = self.chart._last_render
+        if not args:
+            return
+        popup.chart.update_market(*args)
+
     def _update_live_view(self) -> 'None':
         inst_id = self.symbol_combo.currentText()
         timeframe = self.timeframe_combo.currentText()
@@ -1130,6 +1182,7 @@ class MainWindow(QMainWindow):
             delay = max(0, now_ms() - last_ts)
             self.delay_card.value.setText(f'最新K线开盘至今 {delay / 1000:.0f}s')
         self._update_analysis_text(inst_id, frames, latest)
+        self._sync_popup_chart()
 
     def _trend_text(self, frames: 'dict[str, pd.DataFrame]') -> 'str':
         directions = []
