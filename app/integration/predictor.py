@@ -394,7 +394,11 @@ def volatility_outlook(frame: 'pd.DataFrame', timeframe: 'str' = '5m', horizons:
     any_ok = False
     pooled_samples = 0
     for minutes in horizons:
-        bars = max(1, int(round(float(minutes) / period_minutes)))
+        ratio = float(minutes) / period_minutes
+        bars = int(round(ratio))
+        if bars < 1 or not math.isclose(ratio, bars, rel_tol=0.0, abs_tol=1e-9):
+            result[int(minutes)] = {'status': 'insufficient', 'reason': f'{timeframe} K 线无法精确对齐 {minutes} 分钟预测，需要更低周期数据'}
+            continue
         limit = total - bars
         if limit <= _FORECAST_WARMUP + 5:
             result[int(minutes)] = {'status': 'insufficient', 'reason': f'向前 {minutes} 分钟样本不足'}

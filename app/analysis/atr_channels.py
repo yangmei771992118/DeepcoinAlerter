@@ -75,10 +75,16 @@ def compute_channels(frame: 'pd.DataFrame', touch_atr: 'float' = 0.2, rearm_atr:
         flip_direction = 0
         flip_index = -1
         flipped = np.zeros(size, dtype=bool)
+        # 每根 bar 截止时最近一次翻转的方向与位置，供共振判定按 bar 读取，
+        # 避免拿全序列最后一次翻转的标量泄漏未来数据。
+        flip_direction_arr = np.zeros(size, dtype=int)
+        flip_index_arr = np.full(size, -1, dtype=int)
         for index in range(size):
             atr_value = atr_values[index]
             if not np.isfinite(atr_value):
                 direction[index] = current_direction
+                flip_direction_arr[index] = flip_direction
+                flip_index_arr[index] = flip_index
                 continue
             band_lower = mid[index] - float(multiplier) * atr_value
             band_upper = mid[index] + float(multiplier) * atr_value
@@ -121,6 +127,8 @@ def compute_channels(frame: 'pd.DataFrame', touch_atr: 'float' = 0.2, rearm_atr:
                 if is_flipped:
                     support_armed = True
                     resistance_armed = True
+            flip_direction_arr[index] = flip_direction
+            flip_index_arr[index] = flip_index
             previous_lower = band_lower
             previous_upper = band_upper
         up_line = np.where(direction == 1, lower, np.nan)
@@ -139,8 +147,8 @@ def compute_channels(frame: 'pd.DataFrame', touch_atr: 'float' = 0.2, rearm_atr:
             'alert_support': alert_support,
             'alert_resistance': alert_resistance,
             'flipped': flipped,
-            'flip_direction': flip_direction,
-            'flip_index': flip_index,
+            'flip_direction_arr': flip_direction_arr,
+            'flip_index_arr': flip_index_arr,
         })
 
     directions = np.vstack([group['direction'] for group in groups])
@@ -165,11 +173,11 @@ def compute_channels(frame: 'pd.DataFrame', touch_atr: 'float' = 0.2, rearm_atr:
                     res_resistance_price[index] = group['upper'][index]
         flipped_now = any(group['flipped'][index] for group in groups)
         recent_bull = sum(1 for group in groups
-                          if group['flip_direction'] == 1 and group['flip_index'] >= 0
-                          and index - group['flip_index'] <= window)
+                          if group['flip_direction_arr'][index] == 1 and group['flip_index_arr'][index] >= 0
+                          and index - group['flip_index_arr'][index] <= window)
         recent_bear = sum(1 for group in groups
-                          if group['flip_direction'] == -1 and group['flip_index'] >= 0
-                          and index - group['flip_index'] <= window)
+                          if group['flip_direction_arr'][index] == -1 and group['flip_index_arr'][index] >= 0
+                          and index - group['flip_index_arr'][index] <= window)
         res_bull[index] = bool(flipped_now and recent_bull >= needed and bull_count[index] >= needed)
         res_bear[index] = bool(flipped_now and recent_bear >= needed and bear_count[index] >= needed)
 

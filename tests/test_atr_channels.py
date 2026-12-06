@@ -157,6 +157,23 @@ def make_frame(count=420, seed=7):
     return pd.DataFrame(rows)
 
 
+def make_trending_frame(count=420):
+    '''每 20 根切换一次 ±3% 方向，制造足够多的三档通道翻转，覆盖共振路径。'''
+    price = 100.0
+    rows = []
+    for index in range(count):
+        sign = 1.0 if (index // 20) % 2 == 0 else -1.0
+        open_price = price
+        close_price = open_price * (1.0 + sign * 0.03)
+        high = max(open_price, close_price) * 1.005
+        low = min(open_price, close_price) * 0.995
+        rows.append({'open_time': 1795900000000 + index * 900000,
+                     'open': open_price, 'high': high, 'low': low, 'close': close_price,
+                     'volume': 100.0})
+        price = close_price
+    return pd.DataFrame(rows)
+
+
 class AtrChannelsTest(unittest.TestCase):
     def setUp(self):
         self.frame = make_frame()
@@ -208,6 +225,30 @@ class AtrChannelsTest(unittest.TestCase):
         self.assertTrue(np.isnan(values[1]))
         self.assertAlmostEqual(values[2], 2.0)
         self.assertAlmostEqual(values[3], (2.0 * 2 + 4.0) / 3)
+
+    def test_resonance_matches_reference_on_flipping_frame(self):
+        # 构造强趋势帧让三档通道真实翻转，确保共振路径被覆盖；
+        # compute_channels 必须与内联参考实现逐值一致（防止未来翻转泄漏）。
+        frame = make_trending_frame()
+        result = compute_channels(frame, resonance_window=3)
+        expected = reference(frame, resonance_window=3)
+        total_flips = sum(int(np.count_nonzero(group['flipped'])) for group in result['levels'])
+        self.assertGreater(total_flips, 0, '测试数据未产生任何翻转，共振断言为空')
+        resonance = result['resonance']
+        for key, expected_key in (('support', 'res_sup'), ('resistance', 'res_res'),
+                                  ('bull', 'res_bull'), ('bear', 'res_bear')):
+            np.testing.assert_array_equal(
+                resonance[key], np.array(expected[expected_key], dtype=bool),
+                err_msg=f'resonance {key} 与参考实现不一致')
+
+    def test_resonance_is_prefix_stable(self):
+        # 共振判定不得依赖未来数据：前缀结果应与完整结果的前缀段逐位一致。
+        full = compute_channels(self.frame, resonance_window=3)
+        prefix = compute_channels(self.frame.iloc[:300].copy(), resonance_window=3)
+        for key in ('support', 'resistance', 'bull', 'bear'):
+            np.testing.assert_array_equal(
+                full['resonance'][key][:300], prefix['resonance'][key],
+                err_msg=f'resonance {key} 前缀不稳定（存在未来数据泄漏）')
 
 
 class ChannelParamsTest(unittest.TestCase):
